@@ -36,8 +36,9 @@ public partial class MainWindow
                 if (_mini || WindowState == WindowState.Minimized || !TryMonitor(source.Handle, out var monitor)) return;
                 var dpi = VisualTreeHelper.GetDpi(this);
                 double width = monitor.Work.Width / dpi.DpiScaleX, height = monitor.Work.Height / dpi.DpiScaleY;
-                MinWidth = Math.Min(minimum.Width, width);
-                MinHeight = Math.Min(minimum.Height, height);
+                double minWidth = Math.Min(minimum.Width, width), minHeight = Math.Min(minimum.Height, height);
+                if (MinWidth != minWidth) MinWidth = minWidth;
+                if (MinHeight != minHeight) MinHeight = minHeight;
                 if (!initial) return;
                 Width = Math.Clamp(Width, MinWidth, Math.Max(MinWidth, width * .92));
                 Height = Math.Clamp(Height, MinHeight, Math.Max(MinHeight, height * .90));

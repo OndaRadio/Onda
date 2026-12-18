@@ -43,14 +43,20 @@
         <Button Width="32" Height="32" Style="{StaticResource RowAction}" Click="Play" AutomationProperties.Name="{DynamicResource UI.Play}"
                 AutomationProperties.HelpText="{Binding Item.Title}" ToolTip="{DynamicResource UI.Play}" x:Name="PlayTrack"/>
         <ui:AlbumArt x:Name="RowCover" Grid.Column="1" Cover="{Binding Item.Cover}" Width="42" Height="42" Radius="1" HorizontalAlignment="Left"/>
-        <TextBlock Grid.Column="2" x:Name="RowTitle" Text="{Binding Item.Title}" TextTrimming="CharacterEllipsis" FontWeight="650"
-                   FontSize="14" ToolTip="{Binding Item.Title}" VerticalAlignment="Center">
-            <TextBlock.Style><Style TargetType="TextBlock"><Style.Triggers>
-                <DataTrigger Binding="{Binding Playing}" Value="True"><Setter Property="Foreground" Value="{StaticResource Signal}"/></DataTrigger>
-            </Style.Triggers></Style></TextBlock.Style>
-        </TextBlock>
-        <TextBlock Grid.Column="3" x:Name="RowArtist" TextTrimming="CharacterEllipsis" FontWeight="550" FontSize="13.5" Foreground="#F5F5F5" VerticalAlignment="Center"/>
-        <TextBlock Grid.Column="4" x:Name="RowAlbum" TextTrimming="CharacterEllipsis" FontWeight="550" FontSize="13.5" Foreground="#E5E5E5" VerticalAlignment="Center"/>
+        <ui:SingleLineCell Grid.Column="2">
+            <TextBlock x:Name="RowTitle" Text="{Binding Item.Title}" TextTrimming="CharacterEllipsis" FontWeight="650"
+                       FontSize="14" ToolTip="{Binding Item.Title}" VerticalAlignment="Center">
+                <TextBlock.Style><Style TargetType="TextBlock"><Style.Triggers>
+                    <DataTrigger Binding="{Binding Playing}" Value="True"><Setter Property="Foreground" Value="{StaticResource Signal}"/></DataTrigger>
+                </Style.Triggers></Style></TextBlock.Style>
+            </TextBlock>
+        </ui:SingleLineCell>
+        <ui:SingleLineCell x:Name="ArtistCell" Grid.Column="3">
+            <TextBlock x:Name="RowArtist" TextTrimming="CharacterEllipsis" FontWeight="550" FontSize="13.5" Foreground="#F5F5F5" VerticalAlignment="Center"/>
+        </ui:SingleLineCell>
+        <ui:SingleLineCell x:Name="AlbumCell" Grid.Column="4">
+            <TextBlock x:Name="RowAlbum" TextTrimming="CharacterEllipsis" FontWeight="550" FontSize="13.5" Foreground="#E5E5E5" VerticalAlignment="Center"/>
+        </ui:SingleLineCell>
         <TextBlock Grid.Column="5" x:Name="RowDate" Text="{Binding DateLabel}" ToolTip="{Binding DateTip}" FontSize="13" FontWeight="Medium" Foreground="#E5E5E5"
                    TextTrimming="CharacterEllipsis" VerticalAlignment="Center" Margin="0,0,10,0"/>
         <TextBlock Grid.Column="6" x:Name="RowQuality" Text="{Binding Quality}" FontSize="12.5" FontWeight="Medium" Foreground="#9A9A9A" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>

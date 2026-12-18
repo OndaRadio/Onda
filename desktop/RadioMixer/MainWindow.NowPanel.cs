@@ -70,8 +70,8 @@ public partial class MainWindow
         new AlbumArt(song.Cover,40,2).Put(row);
         var cue=Card(play?PlayIcon(false,13):Icon("arrow-up-right",17,"Text"),2,"#A4000000").SizeTo(40,40).Put(row);
         cue.Opacity=0;
-        var labels=V(Text(song.Title,14,"Text",600));
-        if(song.Artist.Length>0)Text(song.Artist,12.5,"Muted").Spaced(0,2).Put(labels);
+        var labels=V(new SingleLineCell{Child=Text(song.Title,14,"Text",600)});
+        if(song.Artist.Length>0)new SingleLineCell{Child=Text(song.Artist,12.5,"Muted")}.Spaced(0,2).Put(labels);
         labels.VerticalAlignment=VerticalAlignment.Center;
         labels.Spaced(12,0,12).Put(row,1);
         if(album)Text(song.Album,13,"Muted",500).Spaced(8,0,24).Put(row,2);
@@ -131,6 +131,7 @@ public partial class MainWindow
         public TextBlock? QueueLabel;
         public string? State;
         public int? ListKey;
+        public int Capacity;
     }
 
     private NowDisplay? _nowDisplay;
@@ -196,7 +197,10 @@ public partial class MainWindow
             pane.Quality.Visibility=pane.Quality.Text.Length>0?Visibility.Visible:Visibility.Collapsed;
         }
         int limit=Math.Clamp((int)Math.Ceiling((height-size-180)/PreviewRowHeight)+1,8,36);
-        RefreshNowList(pane,limit);
+        // Keep the existing preview on a restore; scroll and item identity
+        // should survive when the same queue still fills a shorter viewport.
+        pane.Capacity=Math.Max(pane.Capacity,limit);
+        RefreshNowList(pane,pane.Capacity);
         var queueLabel=width<224?Visibility.Collapsed:Visibility.Visible;
         if(pane.QueueLabel is {} label && label.Visibility!=queueLabel)label.Visibility=queueLabel;
     }

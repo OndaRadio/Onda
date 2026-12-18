@@ -46,11 +46,11 @@ public partial class MainWindow
         NowToggle.Tip(Loc.T(panel?"HideNowPlaying":"ShowNowPlaying"));
     }
 
-    private void ArrangeWorkspace(double width)
+    private bool ArrangeWorkspace(double width,bool wide)
     {
         var locked=Store.PrivateProfile && !_api.SignedIn;
         bool showPanel=!locked && (Store.Prefs.ShowNowPlaying??
-            (Frame.ActualWidth>=1600 && _page==Page.Playlist && _current!=null));
+            (wide && _page==Page.Playlist && _current!=null));
         bool compact=(Store.Prefs.CollapsedLibrary??width<1040) || showPanel && width<BothPanesWidth;
         bool railChanged=_railCollapsed!=compact;
         _railCollapsed=compact;
@@ -103,7 +103,7 @@ public partial class MainWindow
         PlayerContent.ColumnDefinitions[0].MinWidth=PlayerContent.ColumnDefinitions[2].MinWidth=minimum;
         UpdatePanelButtons();
         if(railChanged)RefreshSidebar();
-        RefreshPlaybackPanels();
+        return changed;
     }
 
     private void RefreshPlaybackPanels()

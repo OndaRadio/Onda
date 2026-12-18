@@ -13,7 +13,7 @@ public sealed class TrackColumns : Grid
         {
             if(value==_showDate)return;
             _showDate=value;
-            Fit(ActualWidth);
+            InvalidateMeasure();
         }
     }
 
@@ -28,7 +28,14 @@ public sealed class TrackColumns : Grid
         ClipToBounds=true;
         for(int i=0;i<11;i++)ColumnDefinitions.Add(new ColumnDefinition());
         Fit(0);
-        SizeChanged+=(_,e)=>{if(e.WidthChanged)Fit(e.NewSize.Width);};
+    }
+
+    // Choose columns before measuring the text. Waiting for SizeChanged would
+    // first format every visible row at the previous density, then do it again.
+    protected override Size MeasureOverride(Size constraint)
+    {
+        if(double.IsFinite(constraint.Width))Fit(constraint.Width);
+        return base.MeasureOverride(constraint);
     }
 
     private void Fit(double width)

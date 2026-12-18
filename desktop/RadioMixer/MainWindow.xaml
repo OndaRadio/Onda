@@ -42,7 +42,12 @@
                 </Setter.Value>
             </Setter>
         </Style>
-        <DataTemplate x:Key="TrackTemplate"><ui:TrackRow/></DataTemplate>
+        <!-- A recycling panel can retain its previous horizontal extent after
+             restore. Give every row the same usable width as TrackHeader. -->
+        <DataTemplate x:Key="TrackTemplate">
+            <ui:TrackRow HorizontalAlignment="Left"
+                         Width="{Binding ViewportWidth, RelativeSource={RelativeSource AncestorType=ScrollViewer}, Mode=OneWay}"/>
+        </DataTemplate>
         <DataTemplate x:Key="SearchResultTemplate"><ui:SearchResultRow/></DataTemplate>
         <DataTemplate x:Key="RecommendationTemplate"><ui:RecommendationRow Margin="10,0"/></DataTemplate>
         <ItemsPanelTemplate x:Key="RecommendationColumns"><UniformGrid Columns="2"/></ItemsPanelTemplate>
@@ -93,7 +98,7 @@
     <shell:WindowChrome.WindowChrome>
         <shell:WindowChrome CaptionHeight="0" ResizeBorderThickness="6" GlassFrameThickness="0" CornerRadius="0" UseAeroCaptionButtons="False"/>
     </shell:WindowChrome.WindowChrome>
-    <Border x:Name="Frame" BorderThickness="1" BorderBrush="#343539" SizeChanged="WindowSizeChanged">
+    <ui:WorkspaceFrame x:Name="Frame" BorderThickness="1" BorderBrush="#343539">
       <Grid>
         <Grid x:Name="Surface" Background="{StaticResource Base}">
             <Grid.LayoutTransform><ScaleTransform x:Name="LayoutZoom" ScaleX="1" ScaleY="1"/></Grid.LayoutTransform>
@@ -448,5 +453,5 @@
             </Border>
         </Canvas>
       </Grid>
-    </Border>
+    </ui:WorkspaceFrame>
 </Window>

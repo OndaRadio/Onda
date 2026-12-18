@@ -55,6 +55,7 @@ public partial class MainWindow : Window
         Covers.Initialize(store.Storage);
         Loc.Apply(Store.Prefs.UiLanguage);
         InitializeComponent();
+        Frame.Measuring+=size=>FitFrame(size,resizing:true);
         OndaWindowIdentity.Apply(this);
         if (!_isolated) _discordPresence=new DiscordPresence();
         ApplyWindowLanguage();
@@ -506,19 +507,29 @@ public partial class MainWindow : Window
         UpdateChrome();
         MaxBtn.Content=Icon(WindowState==WindowState.Maximized?"copy":"square",13,"#BDBEC3");
     }
-    private void SetZoom()
+    private (double Width,bool Wide)? _workspaceSize;
+    private void SetZoom()=>FitFrame(Frame.RenderSize,resizing:false);
+    private void FitFrame(Size size,bool resizing)
     {
-        if(_mini)return;
-        if(Frame.ActualWidth<=0||Frame.ActualHeight<=0||LayoutZoom==null)return;
+        if(_mini || !_ready || _shutting || size.Width<=0 || size.Height<=0)return;
         // Only a work area below the minimum window can require a downscale.
         // All normal layouts are in native WPF DIPs, independent of monitor DPI.
-        var zoom=Math.Clamp(Math.Min(Frame.ActualWidth/895,Frame.ActualHeight/585),.35,1);
-        LayoutZoom.ScaleX=LayoutZoom.ScaleY=zoom;
-        UpdateChrome();
-        if(_ready)ArrangeWorkspace(Math.Floor((Frame.ActualWidth-Frame.BorderThickness.Left-Frame.BorderThickness.Right)/zoom));
+        var zoom=Math.Clamp(Math.Min(size.Width/895,size.Height/585),.35,1);
+        if(LayoutZoom.ScaleX!=zoom)
+        {
+            LayoutZoom.ScaleX=LayoutZoom.ScaleY=zoom;
+            UpdateChrome();
+        }
+        // A vertical drag only needs normal WPF layout. Explicit changes to the
+        // library, account or panel preference still apply at the same width.
+        var width=Math.Floor((size.Width-Frame.BorderThickness.Left-Frame.BorderThickness.Right)/zoom);
+        bool wide=size.Width>=1600;
+        if(resizing && _workspaceSize==(width,wide))return;
+        _workspaceSize=(width,wide);
+        bool panelChanged=ArrangeWorkspace(width,wide);
+        if(panelChanged || !resizing)RefreshPlaybackPanels();
     }
-    private void WindowSizeChanged(object s,SizeChangedEventArgs e)=>SetZoom();
-    private void HomeSizeChanged(object s,SizeChangedEventArgs e){if(_ready)RefitHome();}
+    private void HomeSizeChanged(object s,SizeChangedEventArgs e){if(_ready && _page==Page.Home)RefitHome();}
     private void MinClick(object s,RoutedEventArgs e)=>WindowState=WindowState.Minimized;
     private void MaxClick(object s,RoutedEventArgs e)=>SwapMax();
     private void CloseClick(object s,RoutedEventArgs e)=>Close();

@@ -43,16 +43,22 @@ public partial class MainWindow
                     // with arrows instead of tabbing through a whole library.
                     KeyboardNavigation.SetTabNavigation(PlaylistStack,KeyboardNavigationMode.Once);
                 }
-                if(_railStyle is not {} old || old.Profile!=_profileRevision || old.Tidal!=_tidalRevision || old.Spotify!=_spotifyRevision)
+                bool newOwner=_railStyle is not {} old || old.Profile!=_profileRevision || old.Tidal!=_tidalRevision || old.Spotify!=_spotifyRevision;
+                if(newOwner)
                 {
                     _railFiltering=false;
                     _railQuery="";
                     _railSelection=null;
                     RailScroll.ScrollToTop();
                 }
+                // Compact and expanded use the same buttons and cover images.
+                // Never reuse them across providers, profile changes or languages.
+                if(newOwner || _railStyle?.Language!=Loc.Code)
+                {
+                    _railEntries.Clear();
+                    PlaylistStack.Children.Clear();
+                }
                 _railStyle=style;
-                _railEntries.Clear();
-                PlaylistStack.Children.Clear();
                 BuildPlaylistTools();
             }
             foreach(var button in Nav.Children.OfType<Button>())
@@ -351,11 +357,12 @@ public partial class MainWindow
             bool needsUpdate=refresh;
             if(!_railEntries.TryGetValue(key,out var entry))
             {
-                _railEntries.Add(key,entry=new SidebarEntry(this,mix,_railCollapsed));
+                _railEntries.Add(key,entry=new SidebarEntry(this,mix));
                 needsUpdate=true;
             }
             if(needsUpdate)
             {
+                entry.SetCompact(_railCollapsed);
                 bool active=_page==Page.Playlist && SamePlaylist(_activeList,mix);
                 bool source=GameIntegrationEnabled && _link.Connected
                     ? _link.Current is { Tuned:true,ManualQueue:false } live && live.StationId==mix.Id
@@ -376,7 +383,9 @@ public partial class MainWindow
         public Mix Playlist=>_mix;
         public readonly Grid Root=GridOf();
         private readonly Button _open;
-        private readonly Button? _options;
+        private readonly Button _options;
+        private readonly StackPanel _info;
+        private readonly Border _badge;
         private readonly ContentControl _cover;
         private readonly TextBlock _title=Text("",13.5,"Text",600);
         private readonly TextBlock _detail=Text("",12.25,"Muted",500);
@@ -385,15 +394,16 @@ public partial class MainWindow
         private Mix _mix;
         private int _index;
         private bool _hasState;
+        private bool? _compact;
         private string? _imageKey;
 
         public void Focus()=>_open.Focus();
 
-        public SidebarEntry(MainWindow window,Mix mix,bool compact)
+        public SidebarEntry(MainWindow window,Mix mix)
         {
             _mix=mix;
             Root.Height=RailRowHeight;
-            var content=GridOf(compact?"*":"38 *");
+            var content=GridOf("38 *");
             _cover=new ContentControl{Width=36,Height=36,VerticalAlignment=VerticalAlignment.Center,
                 HorizontalAlignment=HorizontalAlignment.Center}.Put(content);
             _open=ButtonOf(content,()=>
@@ -414,40 +424,39 @@ public partial class MainWindow
                 {e.Handled=true;ShowOptions(_open);}
                 else window.SidebarRowKeyDown(e,_index);
             };
-            _signal.IsHitTestVisible=false;
-            _pin=window.PlaylistPinButton(()=>_mix,"SidebarPlaylistPin",compact?12:15,compact?21:28);
-            if(_pin!=null)
-            {
-                _pin.Put(Root);
-                _pin.HorizontalAlignment=compact?HorizontalAlignment.Left:HorizontalAlignment.Right;
-                if(compact)
-                {
-                    _pin.Background=BrushFor("Base");
-                    _pin.VerticalAlignment=VerticalAlignment.Bottom;
-                }
-                else _pin.Spaced(0,0,31);
-            }
-            if(compact)
-            {
-                var badge=Card(_signal,9,"Base").SizeTo(19,19).Put(Root);
-                badge.IsHitTestVisible=false;
-                badge.VerticalAlignment=VerticalAlignment.Bottom;
-                badge.HorizontalAlignment=HorizontalAlignment.Right;
-            }
-            else
-            {
-                var info=V(_title,_detail.Spaced(0,1)).Spaced(11,0,_pin==null?32:60).Put(content,1);
-                info.VerticalAlignment=VerticalAlignment.Center;
-                _signal.HorizontalAlignment=HorizontalAlignment.Right;
-                _signal.Spaced(0,0,10).Put(Root);
-                _options=IconButton("ellipsis",Loc.T("PlaylistOptions"),null,17,28).Spaced(0,0,3).Put(Root);
-                _options.Click+=(_,_)=>ShowOptions(_options,includePin:false);
-                AutomationProperties.SetAutomationId(_options,"SidebarPlaylistOptions");
-                _options.IsTabStop=false;
-                _options.HorizontalAlignment=HorizontalAlignment.Right;
-                Root.MouseEnter+=(_,_)=>RevealActions();
-                Root.MouseLeave+=(_,_)=>RevealActions();
-            }
+            _pin=window.PlaylistPinButton(()=>_mix,"SidebarPlaylistPin",15,28);
+            _pin?.Put(Root);
+            _badge=Card(_signal,9,"Base").SizeTo(19,19).Put(Root);
+            _badge.IsHitTestVisible=false;
+            _badge.HorizontalAlignment=HorizontalAlignment.Right;
+            _info=V(new SingleLineCell{Child=_title},new SingleLineCell{Child=_detail}.Spaced(0,1))
+                .Spaced(11,0,_pin==null?32:60).Put(content,1);
+            _info.VerticalAlignment=VerticalAlignment.Center;
+            _options=IconButton("ellipsis",Loc.T("PlaylistOptions"),null,17,28).Spaced(0,0,3).Put(Root);
+            _options.Click+=(_,_)=>ShowOptions(_options,includePin:false);
+            AutomationProperties.SetAutomationId(_options,"SidebarPlaylistOptions");
+            _options.IsTabStop=false;
+            _options.HorizontalAlignment=HorizontalAlignment.Right;
+            Root.MouseEnter+=(_,_)=>RevealActions();
+            Root.MouseLeave+=(_,_)=>RevealActions();
+        }
+
+        public void SetCompact(bool compact)
+        {
+            if(_compact==compact)return;
+            _compact=compact;
+            Grid.SetColumnSpan(_cover,compact?2:1);
+            _info.Visibility=compact?Visibility.Collapsed:Visibility.Visible;
+            _badge.VerticalAlignment=compact?VerticalAlignment.Bottom:VerticalAlignment.Center;
+            _badge.Background=compact?BrushFor("Base"):Brushes.Transparent;
+            _badge.Spaced(0,0,compact?0:8);
+            if(_pin==null)return;
+            _pin.HorizontalAlignment=compact?HorizontalAlignment.Left:HorizontalAlignment.Right;
+            _pin.VerticalAlignment=compact?VerticalAlignment.Bottom:VerticalAlignment.Center;
+            _pin.Background=compact?BrushFor("Base"):Brushes.Transparent;
+            _pin.Width=_pin.Height=compact?21:28;
+            ((TextBlock)_pin.Content).FontSize=compact?12:15;
+            _pin.Spaced(0,0,compact?0:31);
         }
 
         private static string SourceName(Mix mix)=>mix.Kind switch
@@ -496,14 +505,9 @@ public partial class MainWindow
 
         private void RevealActions()
         {
-            if(_options==null)
-            {
-                if(_signal.Parent is Border badge)badge.Visibility=_hasState?Visibility.Visible:Visibility.Collapsed;
-                return;
-            }
-            bool hover=Root.IsMouseOver;
+            bool hover=_compact==false && Root.IsMouseOver;
             _options.Visibility=hover?Visibility.Visible:Visibility.Collapsed;
-            _signal.Visibility=_hasState && !hover?Visibility.Visible:Visibility.Collapsed;
+            _badge.Visibility=_hasState && !hover?Visibility.Visible:Visibility.Collapsed;
         }
     }
 }

@@ -63,12 +63,12 @@ public partial class TrackRow: UserControl
     {
         bool compact=RowRoot.Stacked;
         int gap=RowRoot.Narrow ? 12 : 18;
-        Grid.SetColumn(RowArtist,compact?2:3);
+        Grid.SetColumn(ArtistCell,compact?2:3);
         RowArtist.FontSize=compact?12.5:13.5;
         RowTitle.Spaced(0,0,gap,compact?18:0);
         RowArtist.Spaced(0,compact?18:0,gap);
         RowAlbum.Spaced(0,0,gap);
-        RowAlbum.Visibility=RowRoot.AlbumVisible?Visibility.Visible:Visibility.Collapsed;
+        AlbumCell.Visibility=RowRoot.AlbumVisible?Visibility.Visible:Visibility.Collapsed;
         RowQuality.Visibility=RowRoot.QualityVisible?Visibility.Visible:Visibility.Collapsed;
     }
     private void OnContextChanged(object sender,DependencyPropertyChangedEventArgs e)
