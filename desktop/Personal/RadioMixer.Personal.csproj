@@ -1,0 +1,52 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <Import Project="..\Publisher\OfficialOrigin.props" Condition="'$(OndaPublicBuild)' != 'true' and Exists('..\Publisher\OfficialOrigin.props')" />
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <IsPublishable>false</IsPublishable>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>ONDA.Personal</AssemblyName>
+    <RootNamespace>RadioMixer.Personal</RootNamespace>
+    <AssemblyTitle>ONDA</AssemblyTitle>
+    <Product>ONDA</Product>
+    <Description>ONDA</Description>
+    <Company>ONDA</Company>
+    <PlatformTarget>x64</PlatformTarget>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <StaticWebAssetsEnabled>false</StaticWebAssetsEnabled>
+    <IsTransformWebConfigDisabled>true</IsTransformWebConfigDisabled>
+    <DebugType>none</DebugType>
+    <DebugSymbols Condition="'$(Configuration)' != 'Debug'">false</DebugSymbols>
+    <Deterministic>true</Deterministic>
+    <PathMap Condition="'$(Configuration)' != 'Debug'">$(MSBuildProjectDirectory)=/src/ONDA.Personal</PathMap>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <OndaPublicBuild Condition="'$(OndaPublicBuild)' == ''">false</OndaPublicBuild>
+    <DefineConstants Condition="'$(OndaPublicBuild)' != 'true' and '$(RadioMixerPrivateProfile)' == 'true'">$(DefineConstants);RADIO_MIXER_PRIVATE_PROFILE</DefineConstants>
+    <DefineConstants Condition="'$(OndaPublicBuild)' != 'true' and '$(RadioMixerPrivateProfile)' == 'true' and '$(RadioMixerDeviceLogin)' == 'true'">$(DefineConstants);RADIO_MIXER_DEVICE_LOGIN</DefineConstants>
+    <RadioMixerTidalScopes Condition="'$(OndaPublicBuild)' != 'true' and '$(RadioMixerTidalScopes)' == ''">r_usr</RadioMixerTidalScopes>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="*.cs" />
+    <Compile Include="..\RadioMixer\Models\PlaylistDate.cs" Link="PlaylistDate.cs" />
+    <Compile Include="..\DesktopProfile.cs" Link="DesktopProfile.cs" />
+    <InternalsVisibleTo Include="RadioMixer.Personal.Tests" />
+    <InternalsVisibleTo Include="ONDA" />
+    <InternalsVisibleTo Include="RadioMixer.Checks" />
+    <InternalsVisibleTo Include="RadioMixer.ApiChecks" />
+    <!-- A public client ID or a trusted confidential exchange, never a packaged client secret. -->
+    <AssemblyMetadata Include="RadioMixer.TidalClientId" Value="$(RadioMixerTidalClientId)" Condition="'$(OndaPublicBuild)' != 'true'" />
+    <AssemblyMetadata Include="RadioMixer.TidalScopes" Value="$(RadioMixerTidalScopes)" Condition="'$(OndaPublicBuild)' != 'true'" />
+    <AssemblyMetadata Include="RadioMixer.TidalMediaHosts" Value="$(RadioMixerTidalMediaHosts)" Condition="'$(OndaPublicBuild)' != 'true'" />
+    <AssemblyMetadata Include="RadioMixer.TidalBroker" Value="$(RadioMixerTidalBroker)" Condition="'$(OndaPublicBuild)' != 'true'" />
+    <AssemblyMetadata Include="RadioMixer.MediaCdn" Value="$(RadioMixerMediaCdn)" Condition="'$(OndaPublicBuild)' != 'true' and '$(RadioMixerMediaCdn)' != ''" />
+  </ItemGroup>
+  <Target Name="ValidatePublicBuildOptions" BeforeTargets="BeforeBuild" Condition="'$(OndaPublicBuild)' == 'true'">
+    <Error Condition="'$(RadioMixerPrivateProfile)' == 'true' or '$(RadioMixerDeviceLogin)' == 'true'"
+           Text="OndaPublicBuild=true cannot be combined with RadioMixerPrivateProfile or RadioMixerDeviceLogin." />
+    <Error Condition="'$(RadioMixerUpdateFeed)' != '' or '$(RadioMixerUpdateKey)' != '' or '$(RadioMixerTidalBroker)' != '' or '$(RadioMixerMediaCdn)' != ''"
+           Text="OndaPublicBuild=true cannot include official release feed, signing key, broker, or media CDN metadata." />
+  </Target>
+  <Import Project="..\AccessPage\AccessPage.props" />
+</Project>

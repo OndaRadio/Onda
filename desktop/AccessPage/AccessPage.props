@@ -1,0 +1,6 @@
+<Project>
+  <ItemGroup>
+    <Compile Include="$(MSBuildThisFileDirectory)AccessPage.cs" Link="AccessPage\AccessPage.cs" />
+    <EmbeddedResource Include="$(MSBuildThisFileDirectory)AccessPage.html" LogicalName="ONDA.AccessPage.html" />
+  </ItemGroup>
+</Project>

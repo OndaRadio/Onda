@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="{{lang}}">
+<head>
+  <meta charset="utf-8">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#000000">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ONDA · {{title}}</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='5'/%3E%3Cg fill='none' stroke='white' stroke-width='2' stroke-linecap='round'%3E%3Cpath d='M8.46 17.54a5 5 0 0 1 0-7.08M15.54 10.46a5 5 0 0 1 0 7.08M5.64 20.36a9 9 0 0 1 0-12.72M18.36 7.64a9 9 0 0 1 0 12.72M9.5 5V8M12 3V8M14.5 5.5V8'/%3E%3Ccircle cx='12' cy='14' r='1.1'/%3E%3C/g%3E%3C/svg%3E">
+  <style nonce="{{nonce}}">
+    html { color-scheme: dark; background: #000; color: #fafafa; }
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font: 1rem/1.5 Inter, "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    main {
+      min-height: 100vh; min-height: 100svh;
+      display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      position: relative; isolation: isolate;
+    }
+    .brand {
+      display: flex; align-items: center; gap: .52rem;
+      position: absolute; top: clamp(1.75rem, 4vw, 4.5rem); left: clamp(1.75rem, 4vw, 4.5rem);
+      color: #fff; font-size: 1.42rem; font-weight: 750; letter-spacing: -.04em;
+    }
+    .brand svg { width: 1.42em; height: 1.42em; }
+    .sleeve { position: absolute; inset: 0; overflow: hidden; z-index: -1; pointer-events: none; }
+    /* A still record, cut from concentric grooves, track bands and a single reflected light. */
+    .record {
+      position: absolute; top: 50%; left: 52%; transform: translate(-100%, -50%);
+      width: min(72vw, 136vh, 105rem); aspect-ratio: 1; border-radius: 50%;
+      background:
+        radial-gradient(circle closest-side,
+          transparent 34%, #030303 34.15%, transparent 34.4%, #060606 39%, #444 39.12%, #040404 39.35%,
+          transparent 39.6% 96%, #161616 96.2%, #040404 97.5%, transparent 98.6%, #111 99.3%, #555 99.6%, #080808 100%),
+        conic-gradient(from 13deg,
+          #0a0a0b, #272728 16deg, #121213 28deg, #070707 63deg, #19191a 88deg,
+          #3e3e3f 112deg, #121213 129deg, #080808 165deg, #111112 190deg,
+          #323233 204deg, #101011 220deg, #070707 251deg, #242425 282deg,
+          #3a3a3b 302deg, #171718 319deg, #0a0a0b);
+    }
+    .record::before, .record::after {
+      content: ""; position: absolute; inset: 0; border-radius: inherit;
+      mask-image: radial-gradient(circle closest-side, transparent 39.6%, #000 39.8% 96%, transparent 96.15%);
+    }
+    .record::before {
+      background:
+        repeating-radial-gradient(circle closest-side, #0009 0, #0002 1px, #fff1 1.6px, #0007 2.4px, #0003 3.2px),
+        repeating-radial-gradient(circle closest-side, transparent 0, #fff1 1.2%, transparent 2.1%, #0002 2.3%, transparent 4.5%);
+    }
+    .record::after {
+      background: radial-gradient(circle closest-side, transparent 40%, #0002 48.4%, #060606 48.5% 49.3%, #ffffff26 49.4%,
+        transparent 49.65% 58.2%, #040404 58.3% 59.1%, #ffffff20 59.25%, transparent 59.5% 69%,
+        #060606 69.15% 70%, #ffffff26 70.15%, transparent 70.4% 78.9%, #080808 79% 79.85%, #ffffff20 80%,
+        transparent 80.3% 88%, #070707 88.15% 88.9%, #ffffff25 89.05%, transparent 89.3%);
+    }
+    .label {
+      position: absolute; inset: 33%; width: 34%; height: 34%;
+      color: #111; transform: rotate(-14deg); border-radius: 50%;
+      background: #ff6035; box-shadow: inset 0 0 0 1px #0005, 0 0 0 2px #000;
+    }
+    .copy {
+      grid-column: 2; align-self: center; justify-self: center;
+      width: min(400px, 76%); margin: 6rem 0 6rem 3vw;
+    }
+    .copy:lang(ko) { word-break: keep-all; overflow-wrap: anywhere; }
+    .copy:lang(ja), .copy:lang(zh) { line-break: strict; }
+    .copy:lang(he) h1, .copy:lang(ja) h1, .copy:lang(ko) h1, .copy:lang(zh) h1 {
+      line-height: 1.22; letter-spacing: normal;
+    }
+    h1 { margin: 0; font-size: clamp(2.35rem, 3.65vw, 3.25rem); font-weight: 750;
+      line-height: 1.1; letter-spacing: -.04em; text-wrap: balance; overflow-wrap: anywhere; }
+    .copy:not([data-view="signin"]) h1 { font-size: clamp(2rem, 3.5vw, 2.625rem); }
+    p { margin: 0; }
+    #msg { margin-top: 1rem; color: #b7b7b7; font-size: 1.0625rem; line-height: 1.5; text-wrap: balance; }
+    #actions { margin-top: 2rem; }
+    #button { min-height: 40px; position: relative; display: grid; align-items: center; }
+    #button > * { grid-area: 1 / 1; min-width: 0; }
+    #google { width: 100%; }
+    #google:focus-within { outline: 2px solid #fff; outline-offset: 4px; border-radius: 2rem; }
+    #status, noscript { color: #c9c9c9; font-size: .9375rem; }
+    #status:empty { display: none; }
+    .hint { margin-top: 2rem; padding-top: 1.25rem; border-top: 1px solid #262626;
+      display: flex; align-items: flex-start; gap: .75rem; color: #a4a4a4; font-size: .875rem; line-height: 1.5; text-wrap: balance; }
+    .hint svg { width: 18px; height: 18px; flex: none; margin-top: 2px; }
+    #cancel { display: inline-block; font-size: .9375rem; font-weight: 600; color: #ddd;
+      margin-top: 1rem; padding: .5rem 0; text-decoration: none; }
+    #cancel:hover, #cancel:focus-visible { color: #fff; text-decoration: underline; text-underline-offset: .22em; }
+    .symbol { width: 44px; height: 44px; margin-bottom: 1.5rem; color: #ff6035; }
+    .symbol, .symbol > *, .copy:not([data-view="signin"]) #actions { display: none; }
+    [hidden] { display: none !important; }
+    [data-view="done"] .symbol, [data-view="done"] .check,
+    [data-view="expired"] .symbol, [data-view="expired"] .clock,
+    [data-view="error"] .symbol, [data-view="error"] .warning,
+    [data-view="waiting"] .symbol, [data-view="waiting"] .levels { display: block; }
+    .levels path { transform-origin: center; animation: pulse .8s ease-in-out infinite alternate; }
+    .levels path:nth-child(2) { animation-delay: -.6s; }
+    .levels path:nth-child(3) { animation-delay: -.3s; }
+    @keyframes pulse { from { transform: scaleY(.26); } to { transform: scaleY(1); } }
+    @media (prefers-reduced-motion: reduce) { .levels path { animation: none; } }
+    @media (max-aspect-ratio: 6/5) {
+      .record { width: 75vw; left: 49%; }
+      .copy { width: min(400px, 84%); margin-left: 0; }
+    }
+    @media (min-aspect-ratio: 21/10) {
+      .record { left: 50%; }
+      .copy { justify-self: start; margin-left: min(9vw, 14rem); }
+    }
+    @media (max-width: 48rem) {
+      main { display: flex; align-items: center; justify-content: center; padding: 5.5rem 1.5rem 3rem; }
+      .copy { width: min(100%, 400px); min-width: 0; margin: 0; }
+      .brand { top: 1.5rem; left: 1.5rem; font-size: 1.18rem; }
+      h1 { font-size: clamp(2rem, 8.6vw, 2.625rem); }
+      .copy:not([data-view="signin"]) h1 { font-size: clamp(1.875rem, 8.6vw, 2.25rem); }
+      #msg { font-size: 1rem; }
+      .sleeve { height: min(30vh, 15rem); }
+      .record { top: 0; left: 85%; width: min(84vw, 55vh); transform: translate(-50%, -50%); }
+      @media (min-height: 36rem) { main { padding-top: min(42vw, 27.5vh, 15rem); padding-bottom: 5.5rem; } }
+      @media (max-height: 35.99rem) { .sleeve { display: none; } }
+    }
+    @media (max-height: 29rem) {
+      main { padding-top: 5rem; padding-bottom: 2rem; }
+      .copy { margin-block: 0; }
+      .brand { top: 1.25rem; }
+    }
+    @media (forced-colors: active) { .sleeve { display: none; } }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="brand">
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <g id="mark">
+          <circle cx="12" cy="14" r="2.1" fill="currentColor"/>
+          <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
+            d="M8.46 17.54a5 5 0 0 1 0-7.08M15.54 10.46a5 5 0 0 1 0 7.08M5.64 20.36a9 9 0 0 1 0-12.72M18.36 7.64a9 9 0 0 1 0 12.72M9.5 5V8M12 3V8M14.5 5.5V8"/>
+        </g>
+      </svg>ONDA
+    </div>
+    <div class="sleeve" aria-hidden="true">
+      <div class="record">
+        <svg class="label" viewBox="0 0 300 300">
+          <defs>
+            <filter id="paper">
+              <feTurbulence type="fractalNoise" baseFrequency=".8" numOctaves="3" seed="12"/>
+              <feColorMatrix type="saturate" values="0"/>
+            </filter>
+          </defs>
+          <circle cx="150" cy="150" r="150" filter="url(#paper)" opacity=".14"/>
+          <g fill="none" stroke="currentColor">
+            <circle cx="150" cy="150" r="141" opacity=".67" stroke-width="1.15"/>
+            <circle cx="150" cy="150" r="52" opacity=".23"/>
+            <circle cx="150" cy="150" r="50" stroke="white" opacity=".2"/>
+          </g>
+          <text x="150" y="85" fill="currentColor" text-anchor="middle" font-family="Arial, Helvetica, sans-serif"
+            font-size="52" font-weight="900" letter-spacing="-3">ONDA</text>
+          <circle cx="150" cy="150" r="10.5" fill="#030303" stroke="#111" stroke-width="2"/>
+          <use href="#mark" transform="translate(126 213) scale(2)"/>
+        </svg>
+      </div>
+    </div>
+    <section class="copy" data-view="{{state}}" dir="{{dir}}">
+      <svg class="symbol" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round"
+           stroke-linejoin="round" stroke-width="1.8" aria-hidden="true">
+        <g class="check"><circle cx="12" cy="12" r="10"/><path d="m7.5 12 3 3 6-6"/></g>
+        <g class="clock"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></g>
+        <g class="warning"><circle cx="12" cy="12" r="10"/><path d="M12 7v6m0 4h.01"/></g>
+        <g class="levels" stroke-width="3"><path d="M5 5v14"/><path d="M12 2v20"/><path d="M19 6v12"/></g>
+      </svg>
+      <div aria-live="polite" aria-atomic="true">
+        <h1 id="h">{{heading}}</h1>
+        <p id="msg">{{message}}</p>
+      </div>
+      {{actions}}
+    </section>
+  </main>
+  {{script}}
+</body>
+</html>

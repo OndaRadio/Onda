@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <DebugType Condition="'$(Configuration)' != 'Debug'">none</DebugType>
+    <DebugSymbols Condition="'$(Configuration)' != 'Debug'">false</DebugSymbols>
+    <Deterministic>true</Deterministic>
+    <PathMap Condition="'$(Configuration)' != 'Debug'">$(MSBuildProjectDirectory)=/src/ONDA.Updates</PathMap>
+    <OndaPublicBuild Condition="'$(OndaPublicBuild)' == ''">false</OndaPublicBuild>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="*.cs" />
+    <InternalsVisibleTo Include="RadioMixer.Updates.Tests" />
+    <InternalsVisibleTo Include="RadioMixer.ReleaseSigner" />
+    <!-- Only public data is embedded. The filesystem and environment cannot switch channels at runtime. -->
+    <AssemblyMetadata Include="RadioMixer.UpdateFeed" Value="$(RadioMixerUpdateFeed)" Condition="'$(OndaPublicBuild)' != 'true'" />
+    <AssemblyMetadata Include="RadioMixer.UpdateKey" Value="$(RadioMixerUpdateKey)" Condition="'$(OndaPublicBuild)' != 'true'" />
+  </ItemGroup>
+  <Target Name="ValidatePublicBuildOptions" BeforeTargets="BeforeBuild" Condition="'$(OndaPublicBuild)' == 'true'">
+    <Error Condition="'$(RadioMixerPrivateProfile)' == 'true' or '$(RadioMixerDeviceLogin)' == 'true'"
+           Text="OndaPublicBuild=true cannot be combined with RadioMixerPrivateProfile or RadioMixerDeviceLogin." />
+    <Error Condition="'$(RadioMixerUpdateFeed)' != '' or '$(RadioMixerUpdateKey)' != '' or '$(RadioMixerTidalBroker)' != ''"
+           Text="OndaPublicBuild=true cannot include official release feed, signing key, or broker metadata." />
+  </Target>
+</Project>

@@ -1,0 +1,84 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="..\Publisher\OfficialOrigin.props" Condition="'$(OndaPublicBuild)' != 'true' and Exists('..\Publisher\OfficialOrigin.props')" />
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>RadioMixer</RootNamespace>
+    <AssemblyName>ONDA</AssemblyName>
+    <AssemblyTitle>ONDA</AssemblyTitle>
+    <Company>ONDA</Company>
+    <Product>ONDA</Product>
+    <Description>ONDA</Description>
+    <Version>1.0.0</Version>
+    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <FileVersion>1.0.0.0</FileVersion>
+    <PlatformTarget>x64</PlatformTarget>
+    <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets\RadioMixer.ico</ApplicationIcon>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <Deterministic>true</Deterministic>
+    <PathMap Condition="'$(Configuration)' != 'Debug'">$(MSBuildProjectDirectory)=/src/ONDA</PathMap>
+    <DebugType Condition="'$(Configuration)' == 'Debug'">embedded</DebugType>
+    <DebugType Condition="'$(Configuration)' != 'Debug'">none</DebugType>
+    <DebugSymbols Condition="'$(Configuration)' != 'Debug'">false</DebugSymbols>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <OndaPublicBuild Condition="'$(OndaPublicBuild)' == ''">false</OndaPublicBuild>
+    <DefineConstants Condition="'$(OndaPublicBuild)' == 'true'">$(DefineConstants);RADIO_MIXER_PUBLIC_BUILD</DefineConstants>
+    <DefineConstants Condition="'$(OndaPublicBuild)' != 'true' and '$(RadioMixerPrivateProfile)' == 'true'">$(DefineConstants);RADIO_MIXER_PRIVATE_PROFILE</DefineConstants>
+    <DefineConstants Condition="'$(OndaPublicBuild)' != 'true' and '$(RadioMixerPrivateProfile)' == 'true' and '$(RadioMixerDeviceLogin)' == 'true'">$(DefineConstants);RADIO_MIXER_DEVICE_LOGIN</DefineConstants>
+    <AudioBuild>build</AudioBuild>
+    <AudioBuild Condition="'$(OndaPublicBuild)' != 'true' and '$(RadioMixerPrivateProfile)' == 'true'">build-private</AudioBuild>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- The in-process account library owns the shared profile, playlist date
+         parser and browser callback resource. Bundle each of them just once. -->
+    <Compile Remove="Models\PlaylistDate.cs" />
+    <ProjectReference Include="..\Personal\RadioMixer.Personal.csproj"/>
+    <Content Include="..\Audio\$(AudioBuild)\RadioMixer.Streaming.dll" Condition="'$(OndaPublicBuild)' != 'true' and Exists('..\Audio\$(AudioBuild)\RadioMixer.Streaming.dll')" Link="RadioMixer.Streaming.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="..\DiscordNative\build\Onda.Discord.dll" Condition="'$(OndaPublicBuild)' != 'true' and Exists('..\DiscordNative\build\Onda.Discord.dll')" Link="Onda.Discord.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <!-- Onda.Attest.dll is intentionally NOT bundled as <Content> so it stays outside single-file embedding;
+         Publish.ps1 builds and copies it side-by-side next to ONDA.exe after ONDA.exe is produced. -->
+    <PackageReference Include="NAudio.Wasapi" Version="2.2.1" />
+    <ProjectReference Include="..\Updates\RadioMixer.Updates.csproj"/>
+    <Resource Include="Assets\Fonts\*.ttf;Assets\RadioMixer.ico;Assets\icons.json" />
+    <EmbeddedResource Include="Localization\Translations.json" LogicalName="RadioMixer.Translations.json" />
+    <EmbeddedResource Include="..\Distribution\RadioPlugin.json" LogicalName="RadioMixer.DefaultStation.json" />
+    <Content Include="Assets\Fonts\*.txt;Assets\Lucide-LICENSE.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <InternalsVisibleTo Include="RadioMixer.Checks"/>
+    <InternalsVisibleTo Include="RadioMixer.ApiChecks"/>
+    <AssemblyMetadata Include="RadioMixer.ApiOrigin" Value="$(RadioMixerApiOrigin)" Condition="'$(OndaPublicBuild)' != 'true' and '$(RadioMixerApiOrigin)' != ''" />
+    <AssemblyMetadata Include="RadioMixer.SiteOrigin" Value="$(RadioMixerSiteOrigin)" Condition="'$(OndaPublicBuild)' != 'true' and '$(RadioMixerSiteOrigin)' != ''" />
+    <AssemblyMetadata Include="RadioMixer.MediaCdn" Value="$(RadioMixerMediaCdn)" Condition="'$(OndaPublicBuild)' != 'true' and '$(RadioMixerMediaCdn)' != ''" />
+    <AssemblyMetadata Include="RadioMixer.InjectorSha256" Value="$(RadioMixerInjectorSha256)" Condition="'$(OndaPublicBuild)' != 'true' and '$(RadioMixerInjectorSha256)' != ''" />
+    <AssemblyMetadata Include="RadioMixer.PluginSha256" Value="$(RadioMixerPluginSha256)" Condition="'$(OndaPublicBuild)' != 'true' and '$(RadioMixerPluginSha256)' != ''" />
+    <AssemblyMetadata Include="RadioMixer.LoaderSha256" Value="$(RadioMixerLoaderSha256)" Condition="'$(OndaPublicBuild)' != 'true' and '$(RadioMixerLoaderSha256)' != ''" />
+    <Using Include="System.IO" />
+    <Using Include="System.Net.Http" />
+    <Using Include="System.Windows" />
+    <Using Include="System.Windows.Controls" />
+    <Using Include="System.Windows.Input" />
+    <Using Include="System.Windows.Media" />
+    <Using Include="RadioMixer.Models" />
+    <Using Include="RadioMixer.Services" />
+    <Using Include="RadioMixer.UI" />
+    <Using Include="System.Collections.ObjectModel" />
+  </ItemGroup>
+  <Target Name="ValidatePublicBuildOptions" BeforeTargets="BeforeBuild" Condition="'$(OndaPublicBuild)' == 'true'">
+    <Error Condition="'$(RadioMixerPrivateProfile)' == 'true' or '$(RadioMixerDeviceLogin)' == 'true'"
+           Text="OndaPublicBuild=true cannot be combined with RadioMixerPrivateProfile or RadioMixerDeviceLogin." />
+    <Error Condition="'$(RadioMixerApiOrigin)' != '' or '$(RadioMixerSiteOrigin)' != '' or '$(RadioMixerMediaCdn)' != '' or '$(RadioMixerUpdateFeed)' != '' or '$(RadioMixerUpdateKey)' != '' or '$(RadioMixerTidalBroker)' != '' or '$(RadioMixerInjectorSha256)' != '' or '$(RadioMixerPluginSha256)' != '' or '$(RadioMixerLoaderSha256)' != '' or '$(RadioMixerAttestKey)' != '' or '$(RadioMixerAttestBuildId)' != '' or '$(RadioMixerAttestSha256)' != ''"
+           Text="OndaPublicBuild=true cannot include official origin, media CDN, release feed, signing key, broker, attestation, or binary hash metadata." />
+  </Target>
+  <Target Name="CheckDiscordNative" BeforeTargets="PrepareForPublish" Condition="'$(OndaPublicBuild)' != 'true' and !Exists('..\DiscordNative\build\Onda.Discord.dll')">
+    <Error Text="Run DiscordNative\Build.ps1 before publishing ONDA." />
+  </Target>
+</Project>
+
