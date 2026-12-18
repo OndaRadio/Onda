@@ -6,6 +6,8 @@
 >
 > This repository contains the open-source C# / WPF desktop launcher source code (`RadioMixer`, `Personal`, `Updates`, and `AccessPage`). Official Windows releases (`ONDA-Windows-x64.zip`) are pre-configured and include additional closed-source native components.
 
+**Community:** [Fluxer](https://fluxer.gg/ivpIfzDR)
+
 ---
 
 ## Quick Start (Windows x64)
