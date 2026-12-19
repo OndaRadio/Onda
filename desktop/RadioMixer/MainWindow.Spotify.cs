@@ -329,7 +329,8 @@ public partial class MainWindow
         var (session, cache) = await Task.Run(() =>
         {
             var s = new SpotifySession(Store);
-            return (s, s.HasStoredSession ? Store.LoadSpotifyCache(s.CachedProfile?.Username) : null);
+            return (s, s.HasStoredSession && !string.IsNullOrWhiteSpace(s.CachedProfile?.Username)
+                ? Store.LoadSpotifyCache(s.CachedProfile.Username) : null);
         });
         if (!CanRestore() || !session.HasStoredSession)
         {
@@ -774,7 +775,9 @@ public partial class MainWindow
             catch (Exception) { profile = session.CachedProfile; }
             token.ThrowIfCancellationRequested();
 
-            var restore = _isolated ? null : await Task.Run(() => Store.LoadSpotifyCache(profile?.Username), token);
+            var restore = _isolated || string.IsNullOrWhiteSpace(profile?.Username)
+                ? null
+                : await Task.Run(() => Store.LoadSpotifyCache(profile.Username), token);
             token.ThrowIfCancellationRequested();
             if (!Current()) return;
 
@@ -894,6 +897,7 @@ public partial class MainWindow
                 _spotifyLoading = false;
                 if (!_shutting && !expired)
                 {
+                    RefreshSidebar();
                     if (_page == Page.Library && !SearchBox.IsKeyboardFocused) LibraryPage();
                     else if (_page == Page.Settings) SettingsPage();
                     DrainPendingSpotifyDealerWork(rev);

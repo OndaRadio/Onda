@@ -108,7 +108,19 @@ internal sealed class SpotifyClient
         {
             ct.ThrowIfCancellationRequested();
             string path = $"/playlist/v2/user/{encodedUser}/rootlist?decorate=revision,attributes,length,owner,capabilities&from={offset}&length={pageSize}";
-            byte[] bytes = await SendSpClientAsync(HttpMethod.Get, path, null, null, "application/json", isMutation: false, ct).ConfigureAwait(false);
+            byte[] bytes;
+            try
+            {
+                bytes = await SendSpClientAsync(HttpMethod.Get, path, null, null, "application/json", isMutation: false, ct).ConfigureAwait(false);
+            }
+            catch (SpotifyTrackNotFoundException)
+            {
+                break;
+            }
+            catch (SpotifyAuthException ex) when (!ex.RequiresReauth)
+            {
+                break;
+            }
 
             using var doc = JsonDocument.Parse(bytes, SpotifySession.SafeJsonOptions);
             var root = doc.RootElement;
@@ -119,6 +131,18 @@ internal sealed class SpotifyClient
 
             var metaItems = contents.Get("metaItems").Or(contents.Get("meta_items")).Items().ToList();
             bool alignedMeta = metaItems.Count == items.Count;
+            Dictionary<string, JsonElement>? metaById = null;
+            if (!alignedMeta && metaItems.Count > 0)
+            {
+                metaById = new Dictionary<string, JsonElement>(metaItems.Count, StringComparer.Ordinal);
+                foreach (var metaEl in metaItems)
+                {
+                    if (metaEl.ValueKind != JsonValueKind.Object) continue;
+                    string metaId = Format.ParseSpotifyPlaylistId(metaEl.Str("uri"));
+                    if (metaId.Length == 22 && !metaById.ContainsKey(metaId))
+                        metaById[metaId] = metaEl;
+                }
+            }
 
             for (int j = 0; j < items.Count; j++)
             {
@@ -127,36 +151,57 @@ internal sealed class SpotifyClient
 
                 orderedIds.Add(id);
 
+                JsonElement metaEl = default;
                 if (alignedMeta)
+                    metaEl = metaItems[j];
+                else if (metaById != null)
+                    metaById.TryGetValue(id, out metaEl);
+
+                if (metaEl.ValueKind == JsonValueKind.Object)
                 {
-                    var metaEl = metaItems[j];
-                    if (metaEl.ValueKind == JsonValueKind.Object)
+                    string metaUri = metaEl.Str("uri");
+                    if (metaUri.Length > 0 && !string.Equals(Format.ParseSpotifyPlaylistId(metaUri), id, StringComparison.Ordinal))
+                        continue;
+                    var attrs = metaEl.Get("attributes");
+                    if (attrs.Yes("deletedByOwner") || attrs.Yes("deleted_by_owner"))
                     {
-                        string metaUri = metaEl.Str("uri");
-                        if (metaUri.Length > 0 && !string.Equals(Format.ParseSpotifyPlaylistId(metaUri), id, StringComparison.Ordinal))
-                            continue;
-                        var attrs = metaEl.Get("attributes");
-                        if (attrs.Yes("deletedByOwner") || attrs.Yes("deleted_by_owner"))
-                        {
-                            deletedIds.Add(id);
-                            continue;
-                        }
-                        if (metaEl.Str("revision").Length > 0 ||
-                            (attrs.ValueKind == JsonValueKind.Object && attrs.Str("name").Length > 0))
-                        {
-                            var parsed = ParsePlaylistInfo(id, metaEl);
-                            if (parsed != null)
-                                inlineSummaries[id] = parsed;
-                        }
+                        deletedIds.Add(id);
+                        continue;
+                    }
+                    var caps = metaEl.Get("capabilities");
+                    if (caps.Get("canView").ValueKind == JsonValueKind.False ||
+                        caps.Get("can_view").ValueKind == JsonValueKind.False)
+                    {
+                        deletedIds.Add(id);
+                        continue;
+                    }
+                    if (metaEl.Str("revision").Length > 0 ||
+                        (attrs.ValueKind == JsonValueKind.Object && attrs.Str("name").Length > 0))
+                    {
+                        var parsed = ParsePlaylistInfo(id, metaEl);
+                        if (parsed != null)
+                            inlineSummaries[id] = parsed;
                     }
                 }
             }
 
-            offset += items.Count;
+            bool hasPos = contents.Get("pos").ValueKind is JsonValueKind.Number or JsonValueKind.String;
+            int pos = hasPos ? contents.Num("pos", offset) : offset;
+            if (hasPos && pos < offset && pos + items.Count <= offset)
+                break;
+
+            int nextOffset = Math.Max(offset + items.Count, pos + items.Count);
+            if (nextOffset <= offset)
+                break;
+            offset = nextOffset;
+
             bool truncated = contents.Yes("truncated");
-            if (!truncated || (totalLength > 0 && offset >= totalLength))
+            if (totalLength > 0 ? offset >= totalLength : !truncated)
                 break;
         }
+
+        if (orderedIds.Count == 0)
+            await TryCollectProfilePlaylistsAsync(encodedUser, orderedIds, seen, ct).ConfigureAwait(false);
 
         if (orderedIds.Count == 0) return [];
 
@@ -198,9 +243,11 @@ internal sealed class SpotifyClient
                 {
                     // Sibling hit fatal auth error; abort remaining fetches promptly.
                 }
-                catch (Exception ex) when (ex is HttpRequestException or SpotifyWriteException or JsonException && !workCt.IsCancellationRequested)
+                catch (Exception ex) when (!workCt.IsCancellationRequested &&
+                    (ex is HttpRequestException or SpotifyTrackNotFoundException or SpotifyWriteException or JsonException or InvalidDataException or IOException ||
+                     ex is SpotifyAuthException { RequiresReauth: false }))
                 {
-                    // Skip inaccessible/deleted playlist entries without failing the whole library.
+                    // Skip inaccessible (403), deleted (404), or malformed playlist entries without failing the whole library.
                 }
                 finally
                 {
@@ -228,6 +275,42 @@ internal sealed class SpotifyClient
                 finalList.Add(info);
         }
         return finalList;
+    }
+
+    /// Secondary SpClient fallback when rootlist is empty or unavailable (404/403):
+    /// collects the authenticated user's public profile playlists from user-profile-view/v3.
+    private async Task TryCollectProfilePlaylistsAsync(
+        string encodedUser,
+        List<string> orderedIds,
+        HashSet<string> seen,
+        CancellationToken ct)
+    {
+        try
+        {
+            string path = $"/user-profile-view/v3/profile/{encodedUser}?playlist_limit=200&artist_limit=0&episode_limit=0&market=from_token";
+            byte[] bytes = await SendSpClientAsync(HttpMethod.Get, path, null, null, "application/json", isMutation: false, ct).ConfigureAwait(false);
+            using var doc = JsonDocument.Parse(bytes, SpotifySession.SafeJsonOptions);
+            var root = doc.RootElement;
+            foreach (var item in root.Get("public_playlists").Or(root.Get("publicPlaylists")).Items())
+            {
+                string id = Format.ParseSpotifyPlaylistId(item.Str("uri"));
+                if (id.Length == 22 && seen.Add(id))
+                    orderedIds.Add(id);
+            }
+        }
+        catch (SpotifyAuthException ex) when (ex.RequiresReauth)
+        {
+            throw;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or SpotifyTrackNotFoundException or SpotifyWriteException or JsonException or InvalidDataException or IOException ||
+            ex is SpotifyAuthException { RequiresReauth: false })
+        {
+            // Keep empty playlist list when profile view is also unavailable.
+        }
     }
 
     /// Fetches playlist summary metadata (length, owner, capabilities, cover, revision) without downloading tracks.

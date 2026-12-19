@@ -134,7 +134,7 @@ internal static class Format
     {
         if (string.IsNullOrWhiteSpace(input)) return "";
         var s = input.Trim();
-        var uriMatch = Regex.Match(s, @"^spotify:(?:user:[^:\s]+:)?playlist:([0-9A-Za-z]{22})\z", RegexOptions.CultureInvariant);
+        var uriMatch = Regex.Match(s, @"^spotify:(?:user:[^:\r\n\0]+:)?playlist:([0-9A-Za-z]{22})\z", RegexOptions.CultureInvariant);
         if (uriMatch.Success) return uriMatch.Groups[1].Value;
         if (Uri.TryCreate(s, UriKind.Absolute, out var uri) &&
             (string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
