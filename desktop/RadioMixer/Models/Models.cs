@@ -591,6 +591,7 @@ internal sealed record SpotifyStoredSession(
 internal sealed class SpotifyLibraryCache
 {
     public int Version {get;set;} = 1;
+    public int MatcherVersion {get;set;}
     public string Username {get;set;} = "";
     public DateTimeOffset SavedUtc {get;set;}
     public SpotifyProfile? Profile {get;set;}

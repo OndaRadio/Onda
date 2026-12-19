@@ -75,7 +75,17 @@ public partial class MainWindow
         var local=view.Local.Where(IsTrackAvailable).ToList();
         var tracks=catalog?.Top.Where(IsTrackAvailable).ToList()??[];
         if(tracks.Count==0)tracks=local;
-        var releases=(catalog?.Releases??[]).Concat(LocalAlbums(local)).DistinctBy(m=>m.Id).Where(m=>!m.SpatialOnly && !m.Unavailable).ToList();
+        var catalogReleases=(catalog?.Releases??[]).Where(m=>!m.SpatialOnly && !m.Unavailable).DistinctBy(m=>m.Id).ToList();
+        var coveredLocalIds=catalogReleases.Select(m=>m.Id).ToHashSet(StringComparer.Ordinal);
+        var coveredLocalTitles=catalogReleases
+            .Select(m=>ArtistCatalog.NormalizeReleaseKeyText(m.Title))
+            .Where(k=>k.Length>0)
+            .ToHashSet(StringComparer.Ordinal);
+        var extraLocal=LocalAlbums(local)
+            .Where(m=>!m.SpatialOnly && !m.Unavailable &&
+                coveredLocalIds.Add(m.Id) &&
+                (ArtistCatalog.NormalizeReleaseKeyText(m.Title) is not {Length:>0} key || coveredLocalTitles.Add(key)));
+        var releases=catalogReleases.Concat(extraLocal).ToList();
         _visibleTracks=[];_trackList=null;
         var page=GridOf("*","auto auto *");
         var top=GridOf("auto * auto","auto auto").Spaced(0,0,0,10).Put(page);

@@ -2933,6 +2933,11 @@ public partial class MainWindow
         var progress = Paragraph(Loc.T("ReadingPlaylist"), 14, "Muted");
         StationOperation(Loc.T("AddToRadio"), explicitTitle ?? PlaylistLabel(source), progress, async (ct, valid) =>
         {
+            // Pause background playlist-view resolution so it does not compete with radio import for catalog search quota.
+            var bgResolve = _spotifyResolveTask;
+            _spotifyResolveTask = null;
+            if (bgResolve != null) { try { bgResolve.Cancel(); } catch (ObjectDisposedException) { } }
+
             List<SpotifyTrackInfo> rawTracks;
             SpotifyPlaylistInfo? info = null;
             if (isFav)
@@ -2999,7 +3004,9 @@ public partial class MainWindow
 
             var resolved = matched.OfType<Track>().ToList();
             var songs = RadioSongs(resolved);
-            int unavailable = rawTracks.Count - matched.Count(t => t != null && t.Id > 0 && !t.Unavailable && !t.SpatialOnly);
+            int matchedPlayable = matched.Count(t => t != null && t.Id > 0 && !t.Unavailable && !t.SpatialOnly);
+            int unavailable = rawTracks.Count - matchedPlayable;
+            int duplicates = Math.Max(0, matchedPlayable - songs.Count);
 
             if (songs.Count == 0 && rawTracks.Count > 0)
                 throw new HumanError(Loc.T("SpotifyStationNoMatchedTracks"));
@@ -3029,9 +3036,13 @@ public partial class MainWindow
                 if (_page == Page.Playlist && SamePlaylist(_activeList, source) && _readingPlaylist == null)
                     DrawList(_activeList!);
 
-                Notify(unavailable > 0
-                    ? Loc.F("SpotifyStationAddedPartial", Format.Count(songs.Count), unavailable)
-                    : Loc.F("SpotifyStationAddedAll", PlaylistLabel(saved), Format.Count(songs.Count)));
+                Notify(unavailable > 0 && duplicates > 0
+                    ? Loc.F("SpotifyStationAddedPartialDupes", Format.Count(songs.Count), unavailable, duplicates)
+                    : unavailable > 0
+                        ? Loc.F("SpotifyStationAddedPartial", Format.Count(songs.Count), unavailable)
+                        : duplicates > 0
+                            ? Loc.F("SpotifyStationAddedDupes", PlaylistLabel(saved), Format.Count(songs.Count), duplicates)
+                            : Loc.F("SpotifyStationAddedAll", PlaylistLabel(saved), Format.Count(songs.Count)));
             }
             finally { _mirrorWriter.Release(); }
         });

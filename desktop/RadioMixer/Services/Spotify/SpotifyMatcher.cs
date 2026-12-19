@@ -1,6 +1,8 @@
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Globalization;
+using System.Net;
+using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -12,12 +14,23 @@ namespace RadioMixer.Services.Spotify;
 /// 24-hour negative miss caching, strict version-tag/duration verification, and bounded batch resolution.
 internal sealed class SpotifyMatcher
 {
+    internal const int CurrentMatcherVersion = 2;
     private static readonly TimeSpan NegativeMissTtl = TimeSpan.FromHours(24);
     private const int MaxDurationDeltaSeconds = 4;
+    private const int MaxExactMetaDurationDeltaSeconds = 7;
     private const int MaxParallelSearches = 4;
+    private const int BulkPacingThreshold = 24;
+    private static readonly long BulkSearchSpacingTicks = TimeSpan.FromMilliseconds(45).Ticks;
+    private static readonly TimeSpan[] RateLimitRetryDelays =
+    [
+        TimeSpan.FromMilliseconds(500),
+        TimeSpan.FromMilliseconds(1000),
+        TimeSpan.FromMilliseconds(2000),
+        TimeSpan.FromMilliseconds(3500)
+    ];
 
     private static readonly Regex FeatSuffixRegex = new(
-        @"(?:\s*[\(\[]\s*(?:feat\.?|ft\.?|featuring|with)\s+[^\)\]]+[\)\]]|\s+(?:feat\.?|ft\.?|featuring)\s+.+$)",
+        @"(?:\s*[\(\[]\s*(?:feat\.?|ft\.?|featuring|with|con|prod\.?(?:\s+by)?)\s+[^\)\]]+[\)\]]|\s+(?:(?:-\s*)?(?:feat\.?|ft\.?|featuring)|-\s*prod\.?(?:\s+by)?|prod\.(?:\s+by)?|prod\s+by)\s+.+$)",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
     private static readonly Regex NoiseEditionRegex = new(
@@ -53,14 +66,31 @@ internal sealed class SpotifyMatcher
     private readonly Dictionary<string, DateTimeOffset> _spotifyMisses = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<(MixerApi Api, string Key), Task<(Track? Track, bool TransientError)>> _inFlightToTidal = new();
     private readonly ConcurrentDictionary<(SpotifyClient Client, string Key), Task<(SpotifyTrackInfo? Track, bool TransientError)>> _inFlightToSpotify = new();
+    private readonly Func<TimeSpan, CancellationToken, Task> _delayAsync;
+    private readonly Func<DateTimeOffset> _utcNow;
+    private long _rateLimitUntilTicks;
+    private long _nextBulkSlotTicks;
 
     private bool _dirty;
 
     public SpotifyMatcher(SpotifyLibraryCache? initialCache = null)
+        : this(initialCache, delayAsync: null, utcNow: null)
     {
+    }
+
+    internal SpotifyMatcher(
+        SpotifyLibraryCache? initialCache,
+        Func<TimeSpan, CancellationToken, Task>? delayAsync,
+        Func<DateTimeOffset>? utcNow = null)
+    {
+        _delayAsync = delayAsync ?? DefaultDelayAsync;
+        _utcNow = utcNow ?? DefaultUtcNow;
         if (initialCache != null)
             LoadFromCache(initialCache);
     }
+
+    private static Task DefaultDelayAsync(TimeSpan delay, CancellationToken ct) => Task.Delay(delay, ct);
+    private static DateTimeOffset DefaultUtcNow() => DateTimeOffset.UtcNow;
 
     public bool IsDirty
     {
@@ -106,7 +136,8 @@ internal sealed class SpotifyMatcher
                     if (Format.NormalizeIsrc(kv.Key) is { Length: > 0 } k && kv.Value is { Uri.Length: > 0 })
                         _isrcToSpotify[k] = kv.Value;
 
-            if (cache.TidalMisses != null)
+            bool preserveTidalMisses = cache.MatcherVersion >= CurrentMatcherVersion;
+            if (preserveTidalMisses && cache.TidalMisses != null)
                 foreach (var kv in cache.TidalMisses)
                     if (now - kv.Value < NegativeMissTtl)
                         _tidalMisses[kv.Key] = kv.Value;
@@ -116,7 +147,7 @@ internal sealed class SpotifyMatcher
                     if (now - kv.Value < NegativeMissTtl)
                         _spotifyMisses[kv.Key] = kv.Value;
 
-            _dirty = false;
+            _dirty = !preserveTidalMisses && (cache.TidalMisses?.Count ?? 0) > 0;
         }
     }
 
@@ -126,6 +157,7 @@ internal sealed class SpotifyMatcher
         DateTimeOffset now = DateTimeOffset.UtcNow;
         lock (_gate)
         {
+            cache.MatcherVersion = CurrentMatcherVersion;
             cache.SpotifyToTidal = new Dictionary<string, SpotifyMatchEntry>(_spotifyToTidal, StringComparer.Ordinal);
             cache.TidalToSpotifyUri = new Dictionary<long, string>(_tidalToSpotifyUri);
             cache.TidalToSpotifyTrack = new Dictionary<long, SpotifyTrackInfo>(_tidalToSpotifyTrack);
@@ -229,10 +261,17 @@ internal sealed class SpotifyMatcher
     }
 
     /// Resolves a Spotify track and reports whether failure was due to a transient error rather than confirmed unavailability.
-    public async Task<(Track? Track, bool TransientError)> ResolveToTidalDetailedAsync(
+    public Task<(Track? Track, bool TransientError)> ResolveToTidalDetailedAsync(
         SpotifyTrackInfo sp,
         MixerApi api,
-        CancellationToken ct = default)
+        CancellationToken ct = default) =>
+        ResolveToTidalDetailedInternalAsync(sp, api, bulkPaced: false, ct);
+
+    private async Task<(Track? Track, bool TransientError)> ResolveToTidalDetailedInternalAsync(
+        SpotifyTrackInfo sp,
+        MixerApi api,
+        bool bulkPaced,
+        CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(sp);
         ArgumentNullException.ThrowIfNull(api);
@@ -250,7 +289,7 @@ internal sealed class SpotifyMatcher
             Task<(Track? Track, bool TransientError)>? created = null;
             var task = _inFlightToTidal.GetOrAdd(dedupKey, _ =>
             {
-                created = ResolveToTidalCoreAsync(sp, api, ct);
+                created = ResolveToTidalCoreAsync(sp, api, bulkPaced, ct);
                 return created;
             });
 
@@ -278,9 +317,79 @@ internal sealed class SpotifyMatcher
         }
     }
 
+    private async Task WaitForRateLimitCooldownAsync(CancellationToken ct)
+    {
+        long untilTicks = Volatile.Read(ref _rateLimitUntilTicks);
+        if (untilTicks <= 0) return;
+        long remaining = untilTicks - _utcNow().UtcTicks;
+        if (remaining > 0)
+            await _delayAsync(TimeSpan.FromTicks(remaining), ct).ConfigureAwait(false);
+    }
+
+    private void ExtendRateLimitCooldown(TimeSpan delay)
+    {
+        if (delay <= TimeSpan.Zero) return;
+        long target = _utcNow().UtcTicks + delay.Ticks;
+        while (true)
+        {
+            long current = Volatile.Read(ref _rateLimitUntilTicks);
+            if (current >= target) return;
+            if (Interlocked.CompareExchange(ref _rateLimitUntilTicks, target, current) == current)
+                return;
+        }
+    }
+
+    private async Task WaitForBulkSearchSlotAsync(CancellationToken ct)
+    {
+        long waitTicks = 0;
+        while (true)
+        {
+            long now = _utcNow().UtcTicks;
+            long prev = Volatile.Read(ref _nextBulkSlotTicks);
+            long scheduled = Math.Max(now, prev);
+            long next = scheduled + BulkSearchSpacingTicks;
+            if (Interlocked.CompareExchange(ref _nextBulkSlotTicks, next, prev) == prev)
+            {
+                waitTicks = scheduled - now;
+                break;
+            }
+        }
+        if (waitTicks > 0)
+            await _delayAsync(TimeSpan.FromTicks(waitTicks), ct).ConfigureAwait(false);
+    }
+
+    private async Task<List<Track>> SearchTidalWithRateLimitRetryAsync(
+        MixerApi api,
+        string query,
+        bool bulkPaced,
+        CancellationToken ct)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            ct.ThrowIfCancellationRequested();
+            await WaitForRateLimitCooldownAsync(ct).ConfigureAwait(false);
+            if (bulkPaced)
+                await WaitForBulkSearchSlotAsync(ct).ConfigureAwait(false);
+
+            try
+            {
+                return await api.Search(query, ct).ConfigureAwait(false);
+            }
+            catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.TooManyRequests &&
+                                                  attempt < RateLimitRetryDelays.Length &&
+                                                  !ct.IsCancellationRequested)
+            {
+                TimeSpan backoff = RateLimitRetryDelays[attempt];
+                ExtendRateLimitCooldown(backoff);
+                await _delayAsync(backoff, ct).ConfigureAwait(false);
+            }
+        }
+    }
+
     private async Task<(Track? Track, bool TransientError)> ResolveToTidalCoreAsync(
         SpotifyTrackInfo sp,
         MixerApi api,
+        bool bulkPaced,
         CancellationToken ct)
     {
         string spIsrc = Format.NormalizeIsrc(sp.Isrc);
@@ -288,12 +397,42 @@ internal sealed class SpotifyMatcher
         string searchQuery = BuildSearchQuery(sp.Title, primaryArtist);
 
         var candidates = new List<Track>();
+        Track? winner = null;
+        bool isrcLookupFailed = false;
+
+        // Step 1 (ONDA catalog): /search/?s=<12-char-ISRC> routes directly to exact ISRC lookup on TIDAL.
+        // Try exact ISRC first so ~95% of tracks resolve in 1 request regardless of title/artist formatting.
+        if (!api.Personal && spIsrc.Length > 0)
+        {
+            try
+            {
+                var isrcHits = await SearchTidalWithRateLimitRetryAsync(api, spIsrc, bulkPaced, ct).ConfigureAwait(false);
+                if (isrcHits.Count > 0)
+                {
+                    winner = FindExactIsrcMatch(isrcHits, spIsrc);
+                    if (winner != null)
+                    {
+                        Track stampedIsrc = StampTidalTrack(winner, sp);
+                        RecordBidirectionalMatch(sp, stampedIsrc);
+                        return (stampedIsrc, false);
+                    }
+                    candidates.AddRange(isrcHits);
+                }
+            }
+            catch (Exception ex) when (ex is HttpRequestException or JsonException or HumanError or IOException or OperationCanceledException && !ct.IsCancellationRequested)
+            {
+                return (null, true); // Transient network error — fail fast and do not record a 24h miss!
+            }
+        }
+
+        // Step 2: Text search (primary path on Personal TIDAL bridge or fallback when exact ISRC had no playable hit).
         if (searchQuery.Length > 0)
         {
             try
             {
-                var found = await api.Search(searchQuery, ct).ConfigureAwait(false);
-                if (found.Count > 0) candidates.AddRange(found);
+                var found = await SearchTidalWithRateLimitRetryAsync(api, searchQuery, bulkPaced, ct).ConfigureAwait(false);
+                if (found.Count > 0)
+                    candidates.AddRange(found.Where(h => candidates.All(c => c.Id != h.Id)));
             }
             catch (Exception ex) when (ex is HttpRequestException or JsonException or HumanError or IOException or OperationCanceledException && !ct.IsCancellationRequested)
             {
@@ -301,16 +440,14 @@ internal sealed class SpotifyMatcher
             }
         }
 
-        // Step 1: Instant win on exact normalized ISRC match
-        Track? winner = FindExactIsrcMatch(candidates, spIsrc);
-        bool isrcLookupFailed = false;
+        winner = FindExactIsrcMatch(candidates, spIsrc);
 
-        // If title/artist search didn't return the exact ISRC, try one direct ISRC search
-        if (winner == null && spIsrc.Length > 0)
+        // Personal TIDAL bridge fallback: if title/artist search missed, try one direct ISRC search.
+        if (winner == null && api.Personal && spIsrc.Length > 0)
         {
             try
             {
-                var isrcHits = await api.Search(spIsrc, ct).ConfigureAwait(false);
+                var isrcHits = await SearchTidalWithRateLimitRetryAsync(api, spIsrc, bulkPaced, ct).ConfigureAwait(false);
                 if (isrcHits.Count > 0)
                 {
                     winner = FindExactIsrcMatch(isrcHits, spIsrc);
@@ -324,7 +461,7 @@ internal sealed class SpotifyMatcher
             }
         }
 
-        // Step 2: Strict metadata fallback (version tags + artist overlap + title match + ±4s duration)
+        // Step 3: Strict metadata fallback (version tags + artist overlap + title match + duration check)
         winner ??= SelectBestTidalFallback(sp, candidates);
 
         if (winner != null)
@@ -410,6 +547,7 @@ internal sealed class SpotifyMatcher
             CancellationToken workCt = linkedCts.Token;
             SpotifyAuthException? fatalAuth = null;
 
+            bool bulkPaced = workGroups.Count > BulkPacingThreshold;
             int workerCount = Math.Min(MaxParallelSearches, workGroups.Count);
             var workers = new Task[workerCount];
             for (int w = 0; w < workerCount; w++)
@@ -423,7 +561,7 @@ internal sealed class SpotifyMatcher
                         var (rep, indices) = workGroups[slot];
                         try
                         {
-                            var (resolved, transient) = await ResolveToTidalDetailedAsync(rep, api, workCt).ConfigureAwait(false);
+                            var (resolved, transient) = await ResolveToTidalDetailedInternalAsync(rep, api, bulkPaced, workCt).ConfigureAwait(false);
                             if (transient) Interlocked.Add(ref transientErrors, indices.Count);
                             foreach (int idx in indices)
                             {
@@ -987,12 +1125,13 @@ internal sealed class SpotifyMatcher
     {
         score = 0;
 
-        // 1. Duration gate: must match within ±4 seconds when both durations are known.
+        // 1. Duration gate: allow up to ±7s only when normalized title + artist are near-exact,
+        //    otherwise require ±4s when both durations are known.
         int durationDelta = 0;
         if (srcSec > 0 && candSec > 0)
         {
             durationDelta = Math.Abs(srcSec - candSec);
-            if (durationDelta > MaxDurationDeltaSeconds) return false;
+            if (durationDelta > MaxExactMetaDurationDeltaSeconds) return false;
         }
 
         // 2. Version-tag gate: never confuse original studio track with karaoke/tribute/cover/live/remix/acoustic/spedup/slowed.
@@ -1013,6 +1152,9 @@ internal sealed class SpotifyMatcher
         string candTitle = NormalizeCoreTitle(candRawTitle);
         double titleScore = ComputeTitleSimilarity(srcTitle, candTitle);
         if (titleScore < 0.85)
+            return false;
+
+        if (durationDelta > MaxDurationDeltaSeconds && (titleScore < 0.95 || artistScore < 0.90))
             return false;
 
         score = titleScore * 5.0 + artistScore * 3.0 - durationDelta * 0.25;
