@@ -218,8 +218,13 @@ public partial class MainWindow
         }
         return ordered;
     }
-    private string ResolveTargetGameStation(out bool singleTrackOnly)
+    private string ResolveTargetGameStation(bool dj,out bool singleTrackOnly)
     {
+        if(dj)
+        {
+            singleTrackOnly=true;
+            return "DJ_MIXER";
+        }
         if(_page==Page.Playlist && _activeList is {} active)
         {
             if(active.Id=="DJ_MIXER") { singleTrackOnly=true; return "DJ_MIXER"; }
@@ -328,7 +333,7 @@ public partial class MainWindow
         {
             ClearAudioNote();
             int revision=_playRevision;
-            string targetStation=ResolveTargetGameStation(out bool singleTrackOnly);
+            string targetStation=ResolveTargetGameStation(dj,out bool singleTrackOnly);
             var ordered=(random && supports
                 ? rows.Skip(i).Concat(rows.Take(i)) : rows.Skip(i)).Where(t=>t.Id>0).DistinctBy(t=>t.Id).Take(100).ToList();
             Run(async()=>{
