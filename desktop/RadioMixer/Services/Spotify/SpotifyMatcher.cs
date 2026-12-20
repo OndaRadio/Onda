@@ -249,6 +249,57 @@ internal sealed class SpotifyMatcher
         return false;
     }
 
+    /// Records a verified bidirectional Spotify <-> ONDA track match (e.g. when an already-resolved ONDA track
+    /// is added directly to a Spotify playlist) so downstream station sync avoids redundant catalog searches.
+    public void RecordKnownPair(SpotifyTrackInfo sp, Track tidal)
+    {
+        if (sp == null || tidal == null || tidal.Id <= 0 || tidal.Unavailable || tidal.SpatialOnly || string.IsNullOrEmpty(sp.Uri))
+            return;
+        RecordBidirectionalMatch(sp, StampTidalTrack(tidal, sp));
+    }
+
+    /// Preserves already-matched ONDA tracks from an existing mirrored Radio station (by SpotifyUri or ISRC)
+    /// so incremental diff sync only resolves genuinely new Spotify tracks.
+    public int SeedKnownTidalTracks(IEnumerable<SpotifyTrackInfo> rawTracks, IEnumerable<Track>? existingStationTracks)
+    {
+        if (rawTracks == null || existingStationTracks == null) return 0;
+
+        Dictionary<string, Track>? byUri = null;
+        Dictionary<string, Track>? byIsrc = null;
+        foreach (var existing in existingStationTracks)
+        {
+            if (existing is not { Id: > 0, Unavailable: false, SpatialOnly: false }) continue;
+            if (!string.IsNullOrWhiteSpace(existing.SpotifyUri))
+            {
+                string normUri = SpotifyProtobuf.NormalizeTrackUri(existing.SpotifyUri);
+                if (normUri.Length > 0)
+                    (byUri ??= new(StringComparer.Ordinal)).TryAdd(normUri, existing);
+            }
+            string isrc = Format.NormalizeIsrc(existing.Isrc);
+            if (isrc.Length > 0)
+                (byIsrc ??= new(StringComparer.OrdinalIgnoreCase)).TryAdd(isrc, existing);
+        }
+        if (byUri == null && byIsrc == null) return 0;
+
+        int seeded = 0;
+        foreach (var sp in rawTracks)
+        {
+            if (sp == null || string.IsNullOrEmpty(sp.Uri) || TryGetCachedTidalMatch(sp, out _)) continue;
+            Track? match = null;
+            if (byUri != null && byUri.TryGetValue(sp.Uri, out var uriHit))
+                match = uriHit;
+            else if (byIsrc != null && Format.NormalizeIsrc(sp.Isrc) is { Length: > 0 } spIsrc &&
+                     byIsrc.TryGetValue(spIsrc, out var isrcHit))
+                match = isrcHit;
+            if (match != null)
+            {
+                RecordBidirectionalMatch(sp, StampTidalTrack(match, sp));
+                seeded++;
+            }
+        }
+        return seeded;
+    }
+
     /// Resolves a Spotify track to a playable ONDA/TIDAL FLAC Track using exact ISRC first,
     /// then strict normalized title + primary artist + ±4s duration + version-tag verification.
     public async Task<Track?> ResolveToTidalAsync(

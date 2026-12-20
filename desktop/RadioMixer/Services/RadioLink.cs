@@ -80,16 +80,21 @@ internal sealed class RadioLink : IDisposable
     private bool _canGrant, _disposed;
     public PlayState? Current { get; private set; }
     public bool Connected => Current != null;
+    internal bool HasLivePipe => _pipe is { IsConnected: true };
+    internal string? ConnectedHostPath { get; private set; }
     public string Notice { get; private set; } = "";
     internal PluginTrust? LastTrust { get; private set; }
     public event Action<PlayState?>? Updated;
     public event Action<string>? Unavailable;
 
     private static readonly HashSet<string> Hosts = new(StringComparer.OrdinalIgnoreCase)
-        { "larp", "darner", "vodka", "victory", "xcl", "foxhound", "kelvaroq", "game_scarlett_master" };
+        { "larp", "darner", "vodka", "tequila", "victory", "xcl", "foxhound", "kelvaroq", "game_scarlett_master" };
 
     private static readonly HashSet<string> SelfToolNames = new(StringComparer.OrdinalIgnoreCase)
         { "onda", "radiomixer", "radioinjector" };
+
+    private static readonly HashSet<string> NonGameLauncherNames = new(StringComparer.OrdinalIgnoreCase)
+        { "tequila-launcher", "vodka-launcher", "larp-launcher", "onda", "radiomixer", "radioinjector" };
 
     internal static readonly string ExpectedPluginSha256 =
         typeof(RadioLink).Assembly
@@ -102,16 +107,20 @@ internal sealed class RadioLink : IDisposable
     // a real guest game module, and the exact mapped RadioPlugin.dll.
     internal static bool IsGameHost(string name) => Hosts.Contains(name);
 
+    internal static bool IsNonGameLauncher(string name) =>
+        !string.IsNullOrWhiteSpace(name) && NonGameLauncherNames.Contains(name);
+
     internal static bool IsKnownOrSelectedHost(string processName, string? configuredGamePath)
     {
-        if (string.IsNullOrWhiteSpace(processName)) return false;
+        if (string.IsNullOrWhiteSpace(processName) || IsNonGameLauncher(processName)) return false;
         if (IsGameHost(processName)) return true;
         if (!string.IsNullOrWhiteSpace(configuredGamePath))
         {
             try
             {
                 string selected = Path.GetFileNameWithoutExtension(configuredGamePath);
-                if (!string.IsNullOrEmpty(selected) && processName.Equals(selected, StringComparison.OrdinalIgnoreCase))
+                if (!string.IsNullOrEmpty(selected) && !IsNonGameLauncher(selected) &&
+                    processName.Equals(selected, StringComparison.OrdinalIgnoreCase))
                     return true;
             }
             catch (ArgumentException) { }
@@ -350,7 +359,8 @@ internal sealed class RadioLink : IDisposable
         return moduleName.Equals("game_scarlett_master.exe", StringComparison.OrdinalIgnoreCase) ||
                moduleName.StartsWith("larp-image-", StringComparison.OrdinalIgnoreCase) ||
                moduleName.StartsWith("darner-image-", StringComparison.OrdinalIgnoreCase) ||
-               moduleName.StartsWith("vodka-image-", StringComparison.OrdinalIgnoreCase);
+               moduleName.StartsWith("vodka-image-", StringComparison.OrdinalIgnoreCase) ||
+               moduleName.StartsWith("tequila-image-", StringComparison.OrdinalIgnoreCase);
     }
 
     internal static bool InspectPe64GuestImage(
@@ -816,8 +826,25 @@ internal sealed class RadioLink : IDisposable
     private void Disconnect()
     {
         _pipe?.Dispose(); _pipe = null; _canGrant = false; _renew = default;
+        ConnectedHostPath = null;
         _nextAttempt = DateTimeOffset.UtcNow.AddSeconds(1.7);
         if (Current != null) { Current = null; Updated?.Invoke(null); }
+    }
+
+    private static string? TryReadPipeServerImagePath(NamedPipeClientStream pipe)
+    {
+        try
+        {
+            if (!GetNamedPipeServerProcessId(pipe.SafePipeHandle, out uint id) || id == 0 || id > int.MaxValue)
+                return null;
+            using SafeProcessHandle hProc = OpenProcess(ProcessQueryInformation, false, id);
+            if (hProc.IsInvalid) return null;
+            return GetProcessImagePath(hProc);
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or ObjectDisposedException or UnauthorizedAccessException)
+        {
+            return null;
+        }
     }
 
     private async Task<PlayState> Exchange(object command, CancellationToken cancel)
@@ -886,6 +913,7 @@ internal sealed class RadioLink : IDisposable
                     if (Notice != message) Unavailable?.Invoke(message);
                     Notice = message; return;
                 }
+                ConnectedHostPath = TryReadPipeServerImagePath(_pipe);
             }
             var state = await Exchange(new { cmd = "state" }, lifetime);
             lifetime.ThrowIfCancellationRequested();

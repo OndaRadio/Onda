@@ -53,7 +53,7 @@ public partial class MainWindow
         if(!cursor.Pages.Shuffle)return;
         int split=Math.Clamp(_queueIndex+1,0,_queue.Count);
         var heard=_queue.Take(split).Select(t=>t.Id).ToHashSet();
-        _queue=[.._queue.Take(split),..Shuffled(_queue.Skip(split).Where(t=>!heard.Contains(t.Id)))];
+        _queue=[.._queue.Take(split),..SmartShuffled(_queue.Skip(split).Where(t=>!heard.Contains(t.Id)),_queue.Take(split))];
         if(_page==Page.Queue)QueuePage();
     }
     private string PlayCaption=>_link.Connected?Loc.T("SendToGame"):NeedsPlaybackConsent?Loc.T("Authorize"):Loc.T("Play");
@@ -66,6 +66,7 @@ public partial class MainWindow
     {
         _pendingResume=null;
         _pendingGameHandoff=null;
+        ClearPcToGameHandoff();
         _waitingForFirstPage=null;
         _playRevision++;
         _playRequest?.Cancel();_playRequest=null;
@@ -176,7 +177,7 @@ public partial class MainWindow
             {
                 if(_originalOrder.Count==0)_originalOrder=[.._queue];
                 int after=Math.Max(0,_queueIndex+1);
-                _queue=[.._queue.Take(after),..Shuffled(_queue.Skip(after))];
+                _queue=[.._queue.Take(after),..SmartShuffled(_queue.Skip(after),_queue.Take(after))];
             }
             else RestoreQueueOrder(alignCurrent:true);
             if(_page==Page.Queue)QueuePage();
@@ -195,58 +196,68 @@ public partial class MainWindow
             return id;
         }).ToArray();
     }
-    internal static List<Track> Shuffled(IEnumerable<Track> tracks)
+    internal static List<Track> Shuffled(IEnumerable<Track> tracks)=>SmartShuffle.Shuffle(tracks);
+    private string PreferredActiveGameStation()
     {
-        var pools=tracks.DistinctBy(t=>t.Id).GroupBy(ArtistKey)
-            .Select(g=>(name:g.Key,items:new Queue<Track>(g.OrderBy(_=>Random.Shared.Next())))).OrderBy(_=>Random.Shared.Next()).ToList();
-        var ordered=new List<Track>();var recent=new Queue<string>();
-        // Keep nearby artists varied without discarding the remaining tracks of prolific artists.
-        while(pools.Count>0)
-        {
-            int pick=-1;
-            for(int t=0;t<Math.Min(16,pools.Count*2);t++)
-            {
-                var j=Random.Shared.Next(pools.Count);
-                if(!recent.Contains(pools[j].name)){pick=j;break;}
-            }
-            if(pick<0)pick=pools.FindIndex(p=>!recent.Contains(p.name));
-            if(pick<0)pick=Random.Shared.Next(pools.Count);
-            var (name,items)=pools[pick];
-            ordered.Add(items.Dequeue());recent.Enqueue(name);
-            if(recent.Count>7)recent.Dequeue();
-            if(items.Count==0){pools[pick]=pools[^1];pools.RemoveAt(pools.Count-1);}
-        }
-        return ordered;
+        if(_link.Current is { Tuned: true, StationId.Length: > 0 } st)
+            return st.StationId;
+        return Store.PreferredGameStation();
     }
-    private string ResolveTargetGameStation(bool dj,out bool singleTrackOnly)
+    private string? ResolveStationForMix(Mix? mix)
+    {
+        if(mix==null)return null;
+        if(mix.Id=="DJ_MIXER")return "DJ_MIXER";
+        if(Store.Stations.Any(s=>s.Id==mix.Id))return mix.Id;
+        if(RadioIdFor(mix) is {} mirrored && Store.Stations.Any(s=>s.Id==mirrored))
+            return mirrored;
+        return null;
+    }
+    private string ResolveTargetGameStation(bool dj,out bool singleTrackOnly)=>
+        ResolveTargetGameStationFor(dj,null,out singleTrackOnly);
+    private string ResolveTargetGameStationFor(bool dj,Mix? origin,out bool singleTrackOnly)
     {
         if(dj)
         {
             singleTrackOnly=true;
             return "DJ_MIXER";
         }
+        if(origin!=null)
+        {
+            if(ResolveStationForMix(origin) is {} originStation)
+            {
+                singleTrackOnly=true;
+                return originStation;
+            }
+            singleTrackOnly=false;
+            return PreferredActiveGameStation();
+        }
         if(_page==Page.Playlist && _activeList is {} active)
         {
-            if(active.Id=="DJ_MIXER") { singleTrackOnly=true; return "DJ_MIXER"; }
-            if(Store.Stations.Any(s=>s.Id==active.Id)) { singleTrackOnly=true; return active.Id; }
-            if(RadioIdFor(active) is {} mirrored &&
-               Store.Stations.Any(s=>s.Id==mirrored))
-            { singleTrackOnly=true; return mirrored; }
+            if(ResolveStationForMix(active) is {} activeStation)
+            {
+                singleTrackOnly=true;
+                return activeStation;
+            }
             singleTrackOnly=false;
-            return "DJ_MIXER";
+            return PreferredActiveGameStation();
         }
         if(_page==Page.Search)
         {
             singleTrackOnly=true;
-            return "DJ_MIXER";
+            return PreferredActiveGameStation();
         }
         if(_page==Page.Queue)
         {
+            if(ResolveStationForMix(_playbackOrigin) is {} queueStation)
+            {
+                singleTrackOnly=true;
+                return queueStation;
+            }
             singleTrackOnly=false;
-            return "DJ_MIXER";
+            return PreferredActiveGameStation();
         }
         singleTrackOnly=true;
-        return _link.Current is { Tuned: true, StationId.Length: > 0 } st ? st.StationId : "DJ_MIXER";
+        return PreferredActiveGameStation();
     }
     private void TuneStationInGame(string stationKey,bool clearManualQueue=false)
     {
@@ -255,14 +266,17 @@ public partial class MainWindow
         Run(async()=>{
             if(clearManualQueue) await _link.Send(new { cmd="clear_queue", station=stationKey }, Life);
             else await _link.Send(new { cmd="tune", station=stationKey }, Life);
-            Notify(clearManualQueue ? Loc.F("DynamicMixRestored",Store.MainStation) : Loc.F("SwitchedToInGame",StationTitle(stationKey)));
+            Notify(clearManualQueue && stationKey=="DJ_MIXER"
+                ? Loc.F("DynamicMixRestored",Store.MainStation)
+                : Loc.F("SwitchedToInGame",StationTitle(stationKey)));
         });
     }
     private void ClearGameQueueClick(object s,RoutedEventArgs e)=>ClearGameQueue();
     private void ClearGameQueue()
     {
         if(!_link.Connected)return;
-        TuneStationInGame("DJ_MIXER",clearManualQueue:true);
+        string station=_link.Current is { StationId.Length: > 0 } live ? live.StationId : PreferredActiveGameStation();
+        TuneStationInGame(station,clearManualQueue:true);
     }
     private void StartFrom(Track start,IEnumerable<Track>? collection=null,bool? shuffle=null)
     {
@@ -328,21 +342,35 @@ public partial class MainWindow
             ? (source,CapturePlaylistPages(active,random)) : null;
         if(!_link.Connected)_originalOrder=[..rows];
         if(random && !supports)
-        {rows=[start,..Shuffled(rows.Where(t=>t.Id!=start.Id))];i=0;}
+        {rows=[start,..SmartShuffled(rows.Where(t=>t.Id!=start.Id),[start],origin)];i=0;}
         if(_link.Connected)
         {
             ClearAudioNote();
             int revision=_playRevision;
-            string targetStation=ResolveTargetGameStation(dj,out bool singleTrackOnly);
+            Mix? effectiveOrigin=origin ?? (ReferenceEquals(collection,_queue) ? _playbackOrigin : null);
+            string targetStation=ResolveTargetGameStationFor(dj,effectiveOrigin,out bool singleTrackOnly);
             var ordered=(random && supports
                 ? rows.Skip(i).Concat(rows.Take(i)) : rows.Skip(i)).Where(t=>t.Id>0).DistinctBy(t=>t.Id).Take(100).ToList();
             Run(async()=>{
-                if(singleTrackOnly || ordered.Count==1)
-                    await _link.Send(new{cmd="play",id=start.Id,station=targetStation},Life);
-                else if(supports)
-                    await _link.Send(new{cmd="queue",ids=ordered.Select(t=>t.Id).ToArray(),artists=ArtistGroups(ordered),enabled=random,station=targetStation},Life);
-                else
-                    await _link.Send(new{cmd="queue",ids=ordered.Select(t=>t.Id).ToArray(),station=targetStation},Life);
+                object payload = (singleTrackOnly || ordered.Count==1)
+                    ? new{cmd="play",id=start.Id,station=targetStation}
+                    : supports
+                        ? new{cmd="queue",ids=ordered.Select(t=>t.Id).ToArray(),artists=ArtistGroups(ordered),enabled=random,station=targetStation}
+                        : new{cmd="queue",ids=ordered.Select(t=>t.Id).ToArray(),station=targetStation};
+                try
+                {
+                    await _link.Send(payload,Life);
+                }
+                catch(HumanError ex) when(ex.Message==Loc.T("PluginRejectedCommand") && _link.Connected && targetStation!="DJ_MIXER")
+                {
+                    // Station was added to RadioPlugin.json after the game started; target the active in-game station cleanly.
+                    object fallbackPayload = (singleTrackOnly || ordered.Count==1)
+                        ? new{cmd="play",id=start.Id}
+                        : supports
+                            ? new{cmd="queue",ids=ordered.Select(t=>t.Id).ToArray(),artists=ArtistGroups(ordered),enabled=random}
+                            : new{cmd="queue",ids=ordered.Select(t=>t.Id).ToArray()};
+                    await _link.Send(fallbackPayload,Life);
+                }
                 if(revision!=_playRevision||_shutting)return;
                 _queue=ordered;_queueIndex=0;
                 if(_page==Page.Queue)QueuePage();
@@ -447,7 +475,7 @@ public partial class MainWindow
                 {data.Dispose();return;}
                 _player.Start(data,Store.Prefs.PreviewVolume,resume?.PositionMs??0);
                 _resumePoint=null;
-                Store.Remember(track);SaveSoon();_offset=0;
+                Store.Remember(track);RecordShufflePlayed(track);SaveSoon();_offset=0;
                 ShowShelf();
                 if(_page==Page.Queue)QueuePage();
                 if(_playingDjMix && !_refillingDjMix && _queue.Count-_queueIndex<=3)
@@ -550,7 +578,7 @@ public partial class MainWindow
             var fresh=DjProgramme.Sequence([recs],Store.History,[],25,_queue);
             if(fresh.Count==0)return;
             _originalOrder.AddRange(fresh);
-            _queue.AddRange(_djShuffle?Shuffled(fresh):fresh);
+            _queue.AddRange(_djShuffle?SmartShuffled(fresh,_queue):fresh);
             if(ReferenceEquals(selection,_djMixTracks))_djMixTracks.AddRange(fresh);
             foreach(var t in fresh)Store.Tracks[t.Id]=t;
             if(_page==Page.Queue)AppendQueuedRows();
@@ -603,12 +631,208 @@ public partial class MainWindow
     private bool _radioWasConnected;
     private sealed record GameHandoff(PlayState? Last,PlayState? Audible,long AudibleTick,int Profile);
     private GameHandoff? _pendingGameHandoff;
+    private sealed record PcToGameHandoff(
+        Track Track,
+        long PositionMs,
+        long DurationMs,
+        string? MatchedStationId,
+        bool WasDjMix,
+        List<Track> Queue,
+        int QueueIndex,
+        List<Track> OriginalOrder,
+        Mix? PlaybackOrigin,
+        bool Shuffle,
+        int ProfileRevision,
+        long CapturedTickMs);
+    private PcToGameHandoff? _pcToGameHandoff;
+    private PcToGameHandoff? _preservedDesktopBeforeGame;
+    private bool _pausedByGameLaunch;
+    private bool _dispatchingPcHandoff;
+
+    private void ClearPcToGameHandoff()
+    {
+        _pcToGameHandoff=null;
+        _preservedDesktopBeforeGame=null;
+        _pausedByGameLaunch=false;
+    }
+
+    private PcToGameHandoff? CaptureCurrentDesktopHandoff()
+    {
+        if(_current is not {} song)return null;
+        long durMs=_player.Open ? _player.Duration : _resumePoint?.DurationMs ?? song.Seconds*1000L;
+        long posMs=_player.Open ? _player.Position : _resumePoint?.PositionMs ?? 0L;
+        if(durMs>0) posMs=Math.Clamp(posMs,0,Math.Max(0,durMs-1));
+        else if(posMs<0) posMs=0;
+        string? matchedStation=ResolveStationForMix(_playbackOrigin);
+        if(matchedStation=="DJ_MIXER") matchedStation=null;
+        bool wasDjMix=_playingDjMix || _playbackOrigin is { Kind: ListKind.Radio, Id: "DJ_MIXER" };
+        return new PcToGameHandoff(
+            song,
+            posMs,
+            durMs,
+            matchedStation,
+            wasDjMix,
+            [.._queue],
+            _queueIndex,
+            [.._originalOrder],
+            _playbackOrigin,
+            DesktopShuffle,
+            _profileRevision,
+            Environment.TickCount64);
+    }
+
+    private void PauseDesktopForGameLaunch()
+    {
+        if(!GameIntegrationEnabled || _shutting || _link.Connected || !DesktopPlayback)return;
+        bool activeLoading=_loadingAudio!=null || _resolvingSpotifyAudio!=null;
+        if(!_player.IsPlaying && !activeLoading)return;
+        var snapshot=CaptureCurrentDesktopHandoff();
+        if(snapshot==null)return;
+        _pcToGameHandoff=snapshot;
+        _preservedDesktopBeforeGame=snapshot;
+        _pausedByGameLaunch=true;
+        if(_player.IsPlaying)
+        {
+            Safe(()=>_player.Toggle());
+        }
+        else if(activeLoading)
+        {
+            var pending=_loadingAudio;_loadingAudio=null;
+            if(pending!=null){try{pending.Cancel();}catch(ObjectDisposedException){}}
+            CancelPendingSpotifyResolve(refreshUi:false);
+            _resumePoint=new ResumePoint(snapshot.Track.Id,snapshot.PositionMs,snapshot.DurationMs);
+        }
+        NowPlaying(true);
+    }
+
+    private void OnGameClosedWithoutPipe()
+    {
+        bool wasPaused=_pausedByGameLaunch;
+        _pausedByGameLaunch=false;
+        _pcToGameHandoff=null;
+        _preservedDesktopBeforeGame=null;
+        if(wasPaused)NowPlaying(true);
+    }
+
+    private void SuspendDesktopAudioForGame()
+    {
+        bool hadActiveDesktop=_player.IsPlaying || _loadingAudio!=null || _resolvingSpotifyAudio!=null;
+        if(_pcToGameHandoff==null && hadActiveDesktop)
+        {
+            var snapshot=CaptureCurrentDesktopHandoff();
+            if(snapshot!=null)
+            {
+                _pcToGameHandoff=snapshot;
+                _preservedDesktopBeforeGame=snapshot;
+            }
+        }
+        else if(_preservedDesktopBeforeGame==null && (_player.Open || _resumePoint!=null) && _current!=null)
+        {
+            _preservedDesktopBeforeGame=CaptureCurrentDesktopHandoff();
+        }
+        _pausedByGameLaunch=false;
+        _resumePoint=null;
+        _failedSelection=false;
+        var pending=_loadingAudio;_loadingAudio=null;
+        if(pending!=null){try{pending.Cancel();}catch(ObjectDisposedException){}}
+        CancelPendingSpotifyResolve(refreshUi:false);
+        _player.Close();
+        UpdateDiscordPresence();
+        UpdateMediaKeys();
+    }
+
+    private void TryDispatchPcToGameHandoff(PlayState state)
+    {
+        if(_dispatchingPcHandoff || _pcToGameHandoff is not {} handoff || !_link.HasLivePipe)return;
+        if(state.RequiresAuth && !state.Authorized)return;
+        _pcToGameHandoff=null;
+        _pausedByGameLaunch=false;
+        if(handoff.ProfileRevision!=_profileRevision || Environment.TickCount64-handoff.CapturedTickMs>10*60_000)
+            return;
+
+        string targetStation;
+        if(!string.IsNullOrEmpty(handoff.MatchedStationId) && Store.Stations.Any(s=>s.Id==handoff.MatchedStationId))
+            targetStation=handoff.MatchedStationId;
+        else if(handoff.WasDjMix)
+            targetStation="DJ_MIXER";
+        else
+            targetStation=PreferredActiveGameStation();
+
+        // Already playing the exact track on the target station -> do not restart it.
+        if(state.Tuned && !state.Paused && handoff.Track.Id>0 && state.Id==handoff.Track.Id &&
+           string.Equals(state.StationId,targetStation,StringComparison.Ordinal))
+            return;
+
+        int revision=_playRevision;
+        _dispatchingPcHandoff=true;
+        Run(async()=>{
+            try
+            {
+                object primaryPayload=handoff.Track.Id>0
+                    ? new{cmd="play",id=handoff.Track.Id,station=targetStation}
+                    : new{cmd="tune",station=targetStation};
+                for(int attempt=0;attempt<4;attempt++)
+                {
+                    if(_shutting || !_link.Connected || !_link.HasLivePipe || revision!=_playRevision)return;
+                    try
+                    {
+                        await _link.Send(primaryPayload,Life);
+                        if(!_shutting && revision==_playRevision)
+                            Notify(Loc.F("HandedOffToGame",StationTitle(targetStation)));
+                        return;
+                    }
+                    catch(HumanError ex) when((ex.Message==Loc.T("TuneInToStation") || ex.Message==Loc.T("WaitForTrackChange")) && attempt<3)
+                    {
+                        await Task.Delay(350,Life);
+                    }
+                    catch(HumanError ex) when(ex.Message==Loc.T("PluginRejectedCommand") && _link.Connected && targetStation!="DJ_MIXER")
+                    {
+                        // Station was added to RadioPlugin.json after the game booted; continue without switching to slot 0.
+                        if(handoff.Track.Id>0)
+                            await _link.Send(new{cmd="play",id=handoff.Track.Id},Life);
+                        return;
+                    }
+                }
+            }
+            catch(Exception ex) when(ex is HumanError or OperationCanceledException){}
+            finally{_dispatchingPcHandoff=false;}
+        },silent:true);
+    }
+
+    private bool RestorePreservedDesktopAfterUntunedGame()
+    {
+        if(_preservedDesktopBeforeGame is not {} preserved || !DesktopPlayback)return false;
+        _preservedDesktopBeforeGame=null;
+        if(preserved.ProfileRevision!=_profileRevision || preserved.Track.Id<=0)return false;
+        _queue=preserved.Queue.Count>0 ? [..preserved.Queue] : [preserved.Track];
+        _originalOrder=preserved.OriginalOrder.Count>0 ? [..preserved.OriginalOrder] : [.._queue];
+        _queueIndex=Math.Clamp(preserved.QueueIndex,0,_queue.Count-1);
+        SetPlaybackOrigin(preserved.PlaybackOrigin,preserved.WasDjMix);
+        _current=preserved.Track;
+        _resumePoint=new ResumePoint(preserved.Track.Id,preserved.PositionMs,preserved.DurationMs);
+        UpdateOrder();
+        NowPlaying(true);
+        if(_page==Page.Queue)QueuePage();
+        return true;
+    }
+
     private bool CompleteGameHandoff()
     {
         if(_pendingGameHandoff is not {} pending || _gameDetected || _link.Connected)return false;
         _pendingGameHandoff=null;
-        return !_shutting && pending.Profile==_profileRevision &&
-            TryHandoffFromGame(pending.Last,pending.Audible,pending.AudibleTick);
+        _pcToGameHandoff=null;
+        _pausedByGameLaunch=false;
+        if(_shutting || pending.Profile!=_profileRevision)
+        {
+            _preservedDesktopBeforeGame=null;
+            return false;
+        }
+        if(TryHandoffFromGame(pending.Last,pending.Audible,pending.AudibleTick))
+        {
+            _preservedDesktopBeforeGame=null;
+            return true;
+        }
+        return RestorePreservedDesktopAfterUntunedGame();
     }
     private PlayState? _lastGameState;
     private PlayState? _lastAudibleGameState;
@@ -677,7 +901,7 @@ public partial class MainWindow
                 _originalOrder = [.. rows];
                 if (Store.Prefs.Shuffle && rows.Count > 1)
                 {
-                    rows = [rows[idx], .. Shuffled(rows.Where(t => t.Id != song.Id))];
+                    rows = [rows[idx], .. SmartShuffled(rows.Where(t => t.Id != song.Id), [rows[idx]], stationMix)];
                     idx = 0;
                 }
                 _queue = rows;
@@ -784,14 +1008,25 @@ public partial class MainWindow
             _lastAudibleGameTickMs=0;
         }
         if(_waitingForGame)CancelWaitForGame(notify:false);
-        if(!wasConnected)RefreshGameSettingsIfOpen();
+        if(!wasConnected)
+        {
+            if(!_isolated && _link.ConnectedHostPath is { Length: > 0 } hostPath && Store.RememberDetectedPortal(hostPath))
+                SaveSoon();
+            RefreshGameSettingsIfOpen();
+        }
         StopFollowingPlaylist();
-        if(_player.Open||_loadingAudio!=null||_resolvingSpotifyAudio!=null||_resumePoint!=null)StopDesktop();
+        if(_player.Open||_loadingAudio!=null||_resolvingSpotifyAudio!=null||_resumePoint!=null)SuspendDesktopAudioForGame();
+        if(state.Tuned && state.Id>0)_preservedDesktopBeforeGame=null;
         if(_awaitingGame!=null && _queue.Count>0 && (!state.RequiresAuth || state.Authorized))
         {
+            _pcToGameHandoff=null;
             _awaitingGame=null;
             var order=_awaitingOrder;_awaitingOrder=null;
             StartFrom(_queue[0],_queue,order);
+        }
+        else if(_pcToGameHandoff!=null && _link.HasLivePipe && (!state.RequiresAuth || state.Authorized))
+        {
+            TryDispatchPcToGameHandoff(state);
         }
         if(_repeatButton.IsEnabled || _activeOrder!=(state.ShuffleSupported?state.Shuffle:Store.Prefs.Shuffle))UpdateOrder();
         UpdateAudioControls();
@@ -979,6 +1214,50 @@ public partial class MainWindow
         if(GameAudio)return;
         if(Volume.Value>0){_previousVolume=Volume.Value;Volume.Value=0;}else Volume.Value=_previousVolume;
     }
+    private void InstallPortalFolder(string selectedFolder)
+    {
+        bool autoLoadHint=Store.HasAutoLoadFolderHint(selectedFolder);
+        string modsDir=Store.InstallToVodka(selectedFolder);
+        if(_page==Page.Settings)SettingsPage();
+        Notify(autoLoadHint ? Loc.F("PluginInstalled",modsDir) : Loc.F("PluginInstalledDirectHint",modsDir));
+    }
+    private void AutoDetectPortalAndInstall()
+    {
+        if(!GameIntegrationEnabled || !CheckEnvironmentForAction(requireInjector:false))return;
+        var portals=Store.DiscoverPortals(_detectedHostExePath ?? _link.ConnectedHostPath);
+        if(portals.Count==0)
+        {
+            PickVodkaAndInstall();
+            return;
+        }
+        if(portals.Count==1)
+        {
+            InstallPortalFolder(portals[0].Folder);
+            return;
+        }
+        var choices=V();
+        foreach(var portal in portals)
+        {
+            string badge=portal.IsRunning ? Loc.T("PortalDetectedRunning")
+                : portal.LoaderInstalled ? Loc.T("PortalLoaderInstalled")
+                : Loc.T("PortalReadyToInstall");
+            string detail=badge+"  ·  "+portal.Folder;
+            var row=GridOf("38 * 22");
+            Icon("gamepad-2",19,portal.IsRunning||portal.LoaderInstalled?"Signal":"Muted").Put(row);
+            V(Text(portal.Name,14,"Text",650),Text(detail,12,"Muted").Spaced(0,2))
+                .Put(row,1).VerticalAlignment=VerticalAlignment.Center;
+            Icon("chevron-right",16,"Muted").Put(row,2);
+            var btn=ButtonOf(row,()=>{EndDialog();Safe(()=>InstallPortalFolder(portal.Folder));},portal.Name+"\n"+detail);
+            btn.HorizontalContentAlignment=HorizontalAlignment.Stretch;
+            btn.Padding=new Thickness(8,6,6,6);
+            btn.Height=54;
+            btn.Put(choices);
+        }
+        var scroll=Scroll(choices);
+        scroll.MaxHeight=6*54;
+        var browse=ActionButton(Loc.T("BrowseFolder"),()=>{EndDialog();Safe(()=>PickVodkaAndInstall());},"folder-open").Spaced(0,14);
+        Modal(Loc.T("ChooseDetectedPortal"),V(scroll,browse));
+    }
     private bool PickVodkaAndInstall()
     {
         if(!GameIntegrationEnabled || !CheckEnvironmentForAction(requireInjector:false))return false;
@@ -987,13 +1266,12 @@ public partial class MainWindow
             initial=Store.Prefs.VodkaModsPath;
         else if(Workspace.GameSelected(Store.GameFile))
             initial=Path.GetDirectoryName(Store.GameFile)??"";
+        else if(Workspace.GameSelected(_detectedHostExePath ?? _link.ConnectedHostPath))
+            initial=Path.GetDirectoryName(_detectedHostExePath ?? _link.ConnectedHostPath)??"";
         var pick=new OpenFolderDialog{Title=Loc.T("ChooseModsFolder"),Multiselect=false};
         if(initial.Length>0)pick.InitialDirectory=initial;
         if(pick.ShowDialog(this)!=true)return false;
-        bool autoLoadHint=Store.HasAutoLoadFolderHint(pick.FolderName);
-        string modsDir=Store.InstallToVodka(pick.FolderName);
-        if(_page==Page.Settings)SettingsPage();
-        Notify(autoLoadHint ? Loc.F("PluginInstalled",modsDir) : Loc.F("PluginInstalledDirectHint",modsDir));
+        InstallPortalFolder(pick.FolderName);
         return true;
     }
     private void ConfirmUninstallVodka()

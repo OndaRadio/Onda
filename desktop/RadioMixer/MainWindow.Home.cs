@@ -376,7 +376,9 @@ public partial class MainWindow
         _preResolveCooldownUntil.Clear();
         _confirmedUnavailable.Clear();
         _availabilityRevision++;
-        return ++_profileRevision;
+        int revision=++_profileRevision;
+        ClearRecentShuffleHistory();
+        return revision;
     }
 
     private string RecommendationTitle=>GameIntegrationEnabled?Store.MainStation:Loc.T("RecommendedTracks");

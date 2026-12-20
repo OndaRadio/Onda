@@ -741,15 +741,27 @@ public partial class MainWindow
     private void AddGameConnectionSettings(Panel left)
     {
         bool modOk=Store.IsVodkaInstalled(out var modDir);
-        FrameworkElement modControl=modOk
-            ? H(ActionButton(Loc.T("Change"),()=>Safe(()=>PickVodkaAndInstall()),"folder-open"),
-                ActionButton("DLL",()=>Safe(Store.OpenPluginFolder),"arrow-up-right").Spaced(8),
-                ActionButton(Loc.T("Remove"),ConfirmUninstallVodka,"trash-2").Spaced(8))
-            : H(ActionButton(Loc.T("Install"),()=>Safe(()=>PickVodkaAndInstall()),"download","Text"),
-                ActionButton(Loc.T("DllFolder"),()=>Safe(Store.OpenPluginFolder),"folder-open").Spaced(8));
+        string? activePortalExe=modOk ? Workspace.TryFindPortalExecutable(modDir) : null;
+        string activeModLabel=modOk
+            ? (activePortalExe!=null ? $"{Workspace.PortalDisplayName(activePortalExe)}  ·  {modDir}" : modDir)
+            : "";
+        var modControl=new WrapPanel{Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center};
+        if(modOk)
+        {
+            ActionButton(Loc.T("AutoDetect"),()=>Safe(AutoDetectPortalAndInstall),"radar").Spaced(0,3,8,3).Put(modControl);
+            ActionButton(Loc.T("Change"),()=>Safe(()=>PickVodkaAndInstall()),"folder-open").Spaced(0,3,8,3).Put(modControl);
+            ActionButton("DLL",()=>Safe(Store.OpenPluginFolder),"arrow-up-right").Spaced(0,3,8,3).Put(modControl);
+            ActionButton(Loc.T("Remove"),ConfirmUninstallVodka,"trash-2").Spaced(0,3,0,3).Put(modControl);
+        }
+        else
+        {
+            ActionButton(Loc.T("AutoDetect"),()=>Safe(AutoDetectPortalAndInstall),"radar","Text").Spaced(0,3,8,3).Put(modControl);
+            ActionButton(Loc.T("Install"),()=>Safe(()=>PickVodkaAndInstall()),"download").Spaced(0,3,8,3).Put(modControl);
+            ActionButton(Loc.T("DllFolder"),()=>Safe(Store.OpenPluginFolder),"folder-open").Spaced(0,3,0,3).Put(modControl);
+        }
         Setting(Loc.T("GamePlugin"),
             modOk
-                ? Loc.F("PluginActiveAt",modDir)
+                ? Loc.F("PluginActiveAt",activeModLabel)
                 : Loc.T("GamePluginInstructions"),
             modControl).Put(left);
         bool envWarn=!_isolated && GameConnector.CheckEnvironment(Store).Count>0;

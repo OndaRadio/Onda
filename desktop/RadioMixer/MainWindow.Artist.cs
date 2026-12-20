@@ -8,6 +8,9 @@ namespace RadioMixer;
 
 public partial class MainWindow
 {
+    private const int ArtistReleaseBatch=48;
+    private const double ArtistReleaseScrollThreshold=320;
+
     private sealed class ArtistView(ArtistCredit credit,Track? seed,List<Track> local,string portrait)
     {
         public ArtistCredit Credit {get;}=credit;
@@ -16,7 +19,7 @@ public partial class MainWindow
         public List<Track> Local {get;}=local;
         public ArtistCatalog? Catalog {get;set;}
         public bool Releases {get;set;}
-        public int Shown {get;set;}=24;
+        public int Shown {get;set;}=ArtistReleaseBatch;
     }
 
     private ArtistView? _artistView;
@@ -111,7 +114,7 @@ public partial class MainWindow
         if(tracks.Count>0)
         {
             PlaylistPill(PlayCaption,()=>StartFrom(tracks[0],tracks,false),NeedsPlaybackConsent?"arrow-up-right":"play",true).Put(actions);
-            PlaylistPill(Loc.T("Shuffle"),()=>StartFrom(tracks[Random.Shared.Next(tracks.Count)],tracks,true),"shuffle").Spaced(8).Put(actions);
+            PlaylistPill(Loc.T("Shuffle"),()=>StartFrom(PickShuffleStart(tracks,null),tracks,true),"shuffle").Spaced(8).Put(actions);
         }
         if(failed)IconButton("refresh-cw",Loc.T("Retry"),()=>LoadArtist(view)).Spaced(tracks.Count>0?8:0).Put(actions);
         // Use the translated buttons' measured width and the space between the
@@ -167,27 +170,48 @@ public partial class MainWindow
         {
             if(e.WidthChanged)grid.Columns=Math.Clamp((int)Math.Round(e.NewSize.Width/158),2,14);
         };
-        var more=ActionButton(Loc.T("MoreResults"),()=>{ },"chevron-down","Input",34);
-        more.HorizontalAlignment=HorizontalAlignment.Center;
-        more.Put(body);
+        bool appending=false;
         void Append()
         {
-            foreach(var release in releases.Skip(grid.Children.Count).Take(Math.Max(0,view.Shown-grid.Children.Count)))
+            if(appending)return;
+            appending=true;
+            try
             {
-                var art=new AlbumArt(release.Cover,corner:5);
-                art.SetBinding(HeightProperty,new Binding(nameof(ActualWidth)){Source=art});
-                var title=Text(release.Title,13.5,"Text",650).Spaced(0,7,0,3);
-                var caption=release.Total>0?Format.Count(release.Total):view.Credit.Name;
-                var card=ButtonOf(V(art,title,Text(caption,12,"Muted")),()=>OpenList(release),
-                    release.Title+" · "+caption,"Plain");
-                card.HorizontalContentAlignment=HorizontalAlignment.Stretch;
-                card.VerticalContentAlignment=VerticalAlignment.Top;
-                AutomationProperties.SetName(card,Loc.T("OpenAlbum")+" · "+release.Title);
-                card.Spaced(0,0,14,17).Put(grid);
+                int target=Math.Min(releases.Count,Math.Max(view.Shown,ArtistReleaseBatch));
+                for(int i=grid.Children.Count;i<target;i++)
+                {
+                    var release=releases[i];
+                    var art=new AlbumArt(release.Cover,corner:5);
+                    art.SetBinding(HeightProperty,new Binding(nameof(ActualWidth)){Source=art});
+                    var title=Text(release.Title,13.5,"Text",650).Spaced(0,7,0,3);
+                    var caption=release.Total>0?Format.Count(release.Total):view.Credit.Name;
+                    var card=ButtonOf(V(art,title,Text(caption,12,"Muted")),()=>OpenList(release),
+                        release.Title+" · "+caption,"Plain");
+                    card.HorizontalContentAlignment=HorizontalAlignment.Stretch;
+                    card.VerticalContentAlignment=VerticalAlignment.Top;
+                    AutomationProperties.SetName(card,Loc.T("OpenAlbum")+" · "+release.Title);
+                    card.Spaced(0,0,14,17).Put(grid);
+                }
+                view.Shown=grid.Children.Count;
             }
-            more.Visibility=grid.Children.Count<releases.Count?Visibility.Visible:Visibility.Collapsed;
+            finally{appending=false;}
         }
-        more.Click+=(_,_)=>{view.Shown+=24;Append();};
+        void MaybeLoadMore()
+        {
+            if(appending || _shutting || _page!=Page.Artist || view!=_artistView || !view.Releases)return;
+            if(grid.Children.Count>=releases.Count)return;
+            if(scroller.ViewportHeight<=0)return;
+            if(scroller.VerticalOffset+scroller.ViewportHeight<scroller.ExtentHeight-ArtistReleaseScrollThreshold)return;
+            view.Shown=Math.Min(releases.Count,grid.Children.Count+ArtistReleaseBatch);
+            Append();
+        }
+        scroller.ScrollChanged+=(_,e)=>
+        {
+            if(e.VerticalChange<0)return;
+            MaybeLoadMore();
+        };
+        scroller.SizeChanged+=(_,_)=>MaybeLoadMore();
+        scroller.Loaded+=(_,_)=>MaybeLoadMore();
         Append();
         return scroller;
     }

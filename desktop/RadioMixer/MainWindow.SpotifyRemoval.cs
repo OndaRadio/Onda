@@ -84,7 +84,7 @@ public partial class MainWindow
         void Reconcile(SpotifyPlaylistInfo info, List<SpotifyTrackInfo> tracks)
         {
             FenceReads();
-            syncMirror = GameIntegrationEnabled && !AreSpotifyRawTracksEqual(_spotifyPlaylistRawTracks.GetValueOrDefault(list.Id), tracks);
+            syncMirror = GameIntegrationEnabled && (!AreSpotifyRawTracksEqual(_spotifyPlaylistRawTracks.GetValueOrDefault(list.Id), tracks) || IsSpotifySourceDrifted(list.Id));
             ApplyHydratedSpotifyPlaylist(info, tracks, updateOpenView: true, triggerMirrorSync: false);
         }
         try
@@ -107,7 +107,7 @@ public partial class MainWindow
             else
             {
                 // Recently appended items may not yet have a server-issued itemId.
-                (before, raw) = await client.GetPlaylistTracksAsync(list.Id, Life);
+                (before, raw) = await client.GetPlaylistTracksAsync(list.Id, BuildKnownSpotifyMetadataMap(list.Id), Life);
                 if (!Current()) return;
                 targets = fromPicker
                     ? SpotifyPickerRemovalTargets(BuildSpotifyMix(before, raw), songs[0], raw)
@@ -149,7 +149,7 @@ public partial class MainWindow
             // This read also covers pushes queued while submitting the batches.
             // Keep pushes that arrive after the read starts for the next refresh.
             _pendingSpotifyPlaylistIds.Remove(list.Id);
-            var (after, remaining) = await client.GetPlaylistTracksAsync(list.Id, Life);
+            var (after, remaining) = await client.GetPlaylistTracksAsync(list.Id, BuildKnownSpotifyMetadataMap(list.Id), Life);
             if (!Current() || after.Id != list.Id || !after.CanView) return;
             Reconcile(after, remaining);
             writing = false;

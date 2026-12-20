@@ -15,6 +15,8 @@ public partial class MainWindow
         public SearchPage<Track>? Tracks;
         public SearchPage<SearchArtist>? Artists;
         public SearchPage<Mix>? Albums,Playlists;
+        public int[] TrackBatchEnds=[],AlbumBatchEnds=[],ArtistBatchEnds=[],PlaylistBatchEnds=[];
+        public bool TracksFull,AlbumsFull,ArtistsFull,PlaylistsFull;
         public long CheckedAlbumId;
         public Mix? ParentAlbum;
         // Appending replaces a SearchPage and its item list. A shallow copy
@@ -27,6 +29,20 @@ public partial class MainWindow
         public bool More(string group)=>group switch {
             "Brani"=>Tracks?.HasMore==true,"Album"=>Albums?.HasMore==true,
             "Artisti"=>Artists?.HasMore==true,"Playlist"=>Playlists?.HasMore==true,_=>false};
+        public bool FullInitial(string group)=>group switch {
+            "Brani"=>TracksFull,"Album"=>AlbumsFull,"Artisti"=>ArtistsFull,_=>PlaylistsFull};
+        public void MarkFullInitial(string group)
+        {
+            switch(group)
+            {
+                case "Brani": TracksFull=true; break;
+                case "Album": AlbumsFull=true; break;
+                case "Artisti": ArtistsFull=true; break;
+                default: PlaylistsFull=true; break;
+            }
+        }
+        public static int[] AppendEnd(int[] ends,int totalCount)=>
+            totalCount>0 && (ends.Length==0 || ends[^1]<totalCount) ? [..ends,totalCount] : ends;
     }
 
     private readonly record struct LocalMatch(Track Song,int Rank,bool Album);
@@ -38,6 +54,14 @@ public partial class MainWindow
         public readonly HashSet<string> Busy=[],Failed=[];
         public List<LocalMatch> Local=[];
         public bool Preparing=true,RedrawPending;
+        public string? RenderedType;
+        public ListBox? RenderedList;
+        public Grid? FooterHost;
+        public readonly HashSet<string> RenderedRowIds=new(StringComparer.Ordinal);
+        public readonly HashSet<long> RenderedTrackIds=[];
+        public readonly Dictionary<string,int> AutoFillCount=new(StringComparer.Ordinal);
+        public readonly Dictionary<string,int> EmptyBatches=new(StringComparer.Ordinal);
+        public int RenderGeneration;
         public bool Current(MainWindow window)=>!token.IsCancellationRequested && !window._shutting &&
             window._page==Page.Search && ReferenceEquals(window._searchBody?.Tag,this) && data.Matches(window);
     }
@@ -53,7 +77,7 @@ public partial class MainWindow
         _recentSearches.RemoveAll(c=>c.Term==data.Term);
         int rows=(data.Tracks?.Items.Count??0)+(data.Albums?.Items.Count??0)+
             (data.Artists?.Items.Count??0)+(data.Playlists?.Items.Count??0);
-        if(rows is 0 or >500)return;
+        if(rows is 0 or >1000)return;
         _recentSearches.Add(data.Snapshot());
         if(_recentSearches.Count>3)_recentSearches.RemoveAt(0);
     }
@@ -137,20 +161,59 @@ public partial class MainWindow
     private string[] SearchGroups()=>_searchType=="Album"?["Album","Brani"]:_searchType!="Top"?[PrimaryGroup()]:_api.CanSearchArtists?
         ["Brani","Album","Playlist","Artisti"]:["Brani","Album","Playlist"];
 
+    private int VisibleCountForGroup(SearchSession session,string group) => group switch
+    {
+        "Brani" => session.Data.Tracks?.Items.Count(IsTrackAvailable) ?? 0,
+        "Album" => session.Data.Albums?.Items.Count(m=>!m.SpatialOnly && !m.Unavailable) ?? 0,
+        "Playlist" => session.Data.Playlists?.Items.Count(m=>!m.SpatialOnly) ?? 0,
+        "Artisti" => session.Data.Artists?.Items.Count ?? 0,
+        _ => 0
+    };
+
     private void RequestSearch(SearchSession session,bool retry=false,bool more=false)
     {
         if(!session.Current(this) || session.Preparing || session.Data.Term.Length<2 || !CanSearchOnline)return;
+        string primary=PrimaryGroup();
         foreach(string group in SearchGroups())
         {
             if(group!="Playlist" && MixerApi.PublicPlaylistId(session.Data.Term,out _))continue;
             if(session.Busy.Contains(group))continue;
-            if(more && group!=PrimaryGroup())continue;
+            if(more && group!=primary)continue;
             if(retry && !session.Failed.Contains(group))continue;
-            if(!retry && !more && (session.Data.Loaded(group) || session.Failed.Contains(group)))continue;
+            bool loaded=session.Data.Loaded(group);
+            bool topUp=!retry && !more && group==primary && loaded && !session.Data.FullInitial(group) &&
+                session.Data.More(group) && !session.Failed.Contains(group);
+            if(!retry && !more && !topUp && (loaded || session.Failed.Contains(group)))continue;
             if(more && !session.Data.More(group))continue;
+
+            bool append=more || topUp || (retry && loaded && session.Data.More(group));
+            int target;
+            int maxPages;
+            if(group==primary)
+            {
+                if(topUp)
+                {
+                    int visible=VisibleCountForGroup(session,group);
+                    target=Math.Max(MixerApi.SearchPageSize,MixerApi.SearchBatchTarget-visible);
+                    maxPages=4;
+                }
+                else
+                {
+                    target=MixerApi.SearchBatchTarget;
+                    maxPages=4;
+                }
+            }
+            else
+            {
+                // Keep secondary groups fast on Top/Album (1 HTTP page), then top up
+                // smoothly to a full 48-item batch when that tab becomes active.
+                target=MixerApi.SearchPageSize;
+                maxPages=1;
+            }
             session.Failed.Remove(group);
             session.Busy.Add(group);
-            Run(()=>SearchGroup(session,group));
+            if(append)UpdateSearchFooter(session);
+            Run(()=>SearchGroup(session,group,append,target,maxPages));
         }
         CheckParentAlbum(session);
     }
@@ -180,20 +243,25 @@ public partial class MainWindow
         },true);
     }
 
-    private async Task SearchGroup(SearchSession session,string group)
+    private async Task SearchGroup(SearchSession session,string group,bool append,int targetCount,int maxPages)
     {
         var data=session.Data;
         using var limit=CancellationTokenSource.CreateLinkedTokenSource(session.Token);
-        limit.CancelAfter(TimeSpan.FromSeconds(10));
+        limit.CancelAfter(TimeSpan.FromSeconds(maxPages>1?16:10));
         var token=limit.Token;
-        async Task Read<T>(SearchPage<T>? old,Func<int,Task<SearchPage<T>>> fetch,Action<SearchPage<T>> set)
+        var hardCancel=session.Token;
+        async Task Read<T>(SearchPage<T>? old,Func<int,Task<SearchPage<T>>> fetch,Action<SearchPage<T>> set,Action<int> recordBatch)
         {
             // NextOffset counts raw catalogue entries, including hidden releases
             // and repeated IDs. Never derive it from the visible row count.
             var page=await fetch(old?.NextOffset??0);
             if(!session.Current(this))return;
             if(page.Items is List<Track> songs)ObserveCatalogTracks(songs);
-            set(old==null?page:page with {Items=[..old.Items,..page.Items]});
+            var merged=old==null?page:page with {Items=[..old.Items,..page.Items]};
+            set(merged);
+            recordBatch(merged.Items.Count);
+            if(targetCount>=MixerApi.SearchBatchTarget || !merged.HasMore || maxPages>1)
+                data.MarkFullInitial(group);
         }
 
         try
@@ -201,21 +269,55 @@ public partial class MainWindow
             switch(group)
             {
                 case "Brani":
-                    await Read(data.Tracks,offset=>data.Api.SearchTracksPage(data.Term,token,offset),p=>data.Tracks=p);
+                {
+                    var seen=data.Tracks?.Items.Select(t=>t.Id).ToHashSet();
+                    await Read(data.Tracks,
+                        offset=>data.Api.SearchTracksBatch(data.Term,token,offset,targetCount,
+                            static t=>!t.SpatialOnly && !t.Unavailable,seen,hardCancel,maxPages),
+                        p=>data.Tracks=p,
+                        n=>data.TrackBatchEnds=SearchCatalog.AppendEnd(data.TrackBatchEnds,n));
                     break;
+                }
                 case "Artisti":
-                    await Read(data.Artists,offset=>data.Api.SearchArtistsPage(data.Term,token,offset),p=>data.Artists=p);
+                {
+                    var seen=data.Artists?.Items.Select(a=>a.Credit.Id).ToHashSet();
+                    await Read(data.Artists,
+                        offset=>data.Api.SearchArtistsBatch(data.Term,token,offset,targetCount,
+                            null,seen,hardCancel,maxPages),
+                        p=>data.Artists=p,
+                        n=>data.ArtistBatchEnds=SearchCatalog.AppendEnd(data.ArtistBatchEnds,n));
                     break;
+                }
                 case "Album":
-                    await Read(data.Albums,offset=>data.Api.SearchListsPage(data.Term,true,token,offset),p=>data.Albums=p);
+                {
+                    var seen=data.Albums?.Items.Select(m=>m.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    await Read(data.Albums,
+                        offset=>data.Api.SearchListsBatch(data.Term,true,token,offset,targetCount,
+                            static m=>!m.SpatialOnly && !m.Unavailable,seen,hardCancel,maxPages),
+                        p=>data.Albums=p,
+                        n=>data.AlbumBatchEnds=SearchCatalog.AppendEnd(data.AlbumBatchEnds,n));
                     break;
+                }
                 case "Playlist":
                     if(MixerApi.PublicPlaylistId(data.Term,out var id))
                     {
                         var direct=await data.Api.PublicPlaylist(id,token,metadataOnly:true);
-                        if(session.Current(this))data.Playlists=new([direct],1,false,1);
+                        if(session.Current(this))
+                        {
+                            data.Playlists=new([direct],1,false,1);
+                            data.PlaylistBatchEnds=SearchCatalog.AppendEnd(data.PlaylistBatchEnds,1);
+                            data.MarkFullInitial(group);
+                        }
                     }
-                    else await Read(data.Playlists,offset=>data.Api.SearchListsPage(data.Term,false,token,offset),p=>data.Playlists=p);
+                    else
+                    {
+                        var seen=data.Playlists?.Items.Select(m=>m.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                        await Read(data.Playlists,
+                            offset=>data.Api.SearchListsBatch(data.Term,false,token,offset,targetCount,
+                                static m=>!m.SpatialOnly,seen,hardCancel,maxPages),
+                            p=>data.Playlists=p,
+                            n=>data.PlaylistBatchEnds=SearchCatalog.AppendEnd(data.PlaylistBatchEnds,n));
+                    }
                     break;
             }
         }
@@ -227,16 +329,37 @@ public partial class MainWindow
         {
             session.Busy.Remove(group);
             if(group is "Brani" or "Album")CheckParentAlbum(session);
-            if(session.Current(this) && !session.RedrawPending && SearchGroups().Contains(group))
+            if(session.Current(this) && SearchGroups().Contains(group))
             {
-                session.RedrawPending=true;
-                _=Dispatcher.InvokeAsync(()=>
+                bool inPlace=append && group==PrimaryGroup() &&
+                    session.RenderedType==_searchType && session.RenderedList!=null &&
+                    ReferenceEquals(session.RenderedList,SearchList());
+                if(inPlace)
                 {
-                    session.RedrawPending=false;
-                    if(session.Current(this))DrawSearch(session);
-                },System.Windows.Threading.DispatcherPriority.Background);
+                    _=Dispatcher.InvokeAsync(()=>
+                    {
+                        if(session.Current(this))AppendSearchResults(session,group);
+                    },System.Windows.Threading.DispatcherPriority.Background);
+                }
+                else if(!session.RedrawPending)
+                {
+                    int redrawVersion=session.RenderGeneration;
+                    session.RedrawPending=true;
+                    _=Dispatcher.InvokeAsync(()=>
+                    {
+                        session.RedrawPending=false;
+                        if(session.Current(this) && redrawVersion==session.RenderGeneration)DrawSearch(session);
+                    },System.Windows.Threading.DispatcherPriority.Background);
+                }
             }
         }
+    }
+
+    private static int BatchOf(int index,int[] ends)
+    {
+        for(int i=0;i<ends.Length;i++)
+            if(index<ends[i])return i;
+        return ends.Length;
     }
 
     private static int SearchRank(string value,string term,CompareInfo? compare=null)
@@ -272,11 +395,27 @@ public partial class MainWindow
                 Store.History.Count>0?Store.History:_djMixTracks;
             return initial.Where(IsTrackAvailable).DistinctBy(t=>t.Id).Take(50000).ToList();
         }
-        var remote=(data.Tracks?.Items??[]).Where(IsTrackAvailable)
-            .Select(t=>new LocalMatch(t,SearchRank(t.Title,data.Term),false));
-        return remote.Concat(AvailableMatches(session)).DistinctBy(m=>m.Song.Id)
-            .OrderBy(m=>m.Rank).ThenByDescending(m=>m.Rank==0?m.Song.Popularity:0)
-            .Select(m=>m.Song).ToList();
+        var raw=data.Tracks?.Items??[];
+        var ends=data.TrackBatchEnds;
+        var seen=new HashSet<long>();
+        var list=new List<(Track Song,int Batch,int Rank)>(raw.Count+session.Local.Count);
+        for(int i=0;i<raw.Count;i++)
+        {
+            var t=raw[i];
+            if(!IsTrackAvailable(t) || !seen.Add(t.Id))continue;
+            list.Add((t,BatchOf(i,ends),SearchRank(t.Title,data.Term)));
+        }
+        foreach(var local in AvailableMatches(session))
+        {
+            if(!seen.Add(local.Song.Id))continue;
+            list.Add((local.Song,0,local.Rank));
+        }
+        return list
+            .OrderBy(m=>m.Batch)
+            .ThenBy(m=>m.Rank)
+            .ThenByDescending(m=>m.Rank==0?m.Song.Popularity:0)
+            .Select(m=>m.Song)
+            .ToList();
     }
 
     private List<SearchResult> SearchRows(SearchSession session,List<Track> songs)
@@ -284,32 +423,72 @@ public partial class MainWindow
         var data=session.Data;
         string term=data.Term;
         bool blank=term.Length==0;
-        IEnumerable<SearchResult> Albums()
+        List<(SearchResult Row,int Batch)> Albums()
         {
             var remote=data.Albums?.Items??[];
-            if(data.ParentAlbum is {} parent && remote.All(m=>m.Id!=parent.Id))remote=[parent,..remote];
-            var hidden=remote.Where(m=>m.SpatialOnly || m.Unavailable).Select(m=>m.Id).ToHashSet();
+            var ends=data.AlbumBatchEnds;
+            var hidden=remote.Where(m=>m.SpatialOnly || m.Unavailable).Select(m=>m.Id).ToHashSet(StringComparer.Ordinal);
+            var seen=new HashSet<string>(StringComparer.Ordinal);
+            var list=new List<(SearchResult,int)>(remote.Count+4);
+            if(data.ParentAlbum is {} parent && !parent.SpatialOnly && !parent.Unavailable && seen.Add(parent.Id))
+                list.Add((new SearchResult(Collection:parent),0));
+            for(int i=0;i<remote.Count;i++)
+            {
+                var m=remote[i];
+                if(m.SpatialOnly || m.Unavailable || !seen.Add(m.Id))continue;
+                list.Add((new SearchResult(Collection:m),BatchOf(i,ends)));
+            }
             var matches=blank?Store.Tracks.Values.Where(IsTrackAvailable):
                 AvailableMatches(session).Where(m=>m.Album).Select(m=>m.Song);
-            var local=LocalAlbums(matches).Where(m=>!hidden.Contains(m.Id));
-            var all=remote.Where(m=>!m.SpatialOnly && !m.Unavailable).Concat(local).DistinctBy(m=>m.Id);
-            return all.Select(m=>new SearchResult(Collection:m));
+            foreach(var m in LocalAlbums(matches))
+            {
+                if(hidden.Contains(m.Id) || !seen.Add(m.Id))continue;
+                list.Add((new SearchResult(Collection:m),0));
+            }
+            return list;
         }
-        IEnumerable<SearchResult> Playlists()
+        List<(SearchResult Row,int Batch)> Playlists()
         {
-            var owned=AccountPlaylists().Where(m=>SearchRank(m.Title,term)<3);
-            // Keep an account-owned copy editable, and preserve distinct public
-            // playlists with the same title when their catalogue UUID differs.
-            return owned.Concat((data.Playlists?.Items??[]).Where(m=>!m.SpatialOnly)).DistinctBy(m=>m.Id,StringComparer.OrdinalIgnoreCase)
-                .Select(m=>new SearchResult(Collection:m));
+            var seen=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var list=new List<(SearchResult,int)>();
+            foreach(var m in AccountPlaylists().Where(m=>SearchRank(m.Title,term)<3))
+                if(seen.Add(m.Id))list.Add((new SearchResult(Collection:m),0));
+            var remote=data.Playlists?.Items??[];
+            var ends=data.PlaylistBatchEnds;
+            for(int i=0;i<remote.Count;i++)
+            {
+                var m=remote[i];
+                if(m.SpatialOnly || !seen.Add(m.Id))continue;
+                list.Add((new SearchResult(Collection:m),BatchOf(i,ends)));
+            }
+            return list;
         }
-        IEnumerable<SearchResult> Artists()
+        List<(SearchResult Row,int Batch)> Artists()
         {
             if(data.Artists?.Items is {Count:>0} artists)
-                return artists.DistinctBy(a=>a.Credit.Id).Select(a=>new SearchResult(Artist:a));
-            return songs.SelectMany(t=>t.Artists().Where(a=>SearchRank(a.Name,term)<3)
-                .Select(a=>new SearchResult(Artist:new(a,""),Seed:t)))
-                .DistinctBy(r=>r.Artist!.Credit.Id>0?r.Artist.Credit.Id.ToString():r.Artist.Credit.Name,StringComparer.OrdinalIgnoreCase);
+            {
+                var ends=data.ArtistBatchEnds;
+                var seen=new HashSet<long>();
+                var list=new List<(SearchResult,int)>(artists.Count);
+                for(int i=0;i<artists.Count;i++)
+                {
+                    var a=artists[i];
+                    if(!seen.Add(a.Credit.Id))continue;
+                    list.Add((new SearchResult(Artist:a),BatchOf(i,ends)));
+                }
+                return list;
+            }
+            var seenKeys=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var derived=new List<(SearchResult,int)>();
+            foreach(var t in songs)
+            {
+                foreach(var a in t.Artists().Where(a=>SearchRank(a.Name,term)<3))
+                {
+                    string key=a.Id>0?a.Id.ToString():a.Name;
+                    if(seenKeys.Add(key))derived.Add((new SearchResult(Artist:new(a,""),Seed:t),0));
+                }
+            }
+            return derived;
         }
         int Rank(SearchResult row)
         {
@@ -322,28 +501,35 @@ public partial class MainWindow
             if(row.Collection?.Kind==ListKind.PublicPlaylist && match==2)return 1;
             return match;
         }
-        List<SearchResult> Ordered(IEnumerable<SearchResult> rows)=>rows.OrderBy(Rank).ToList();
+        List<SearchResult> Ordered(IEnumerable<(SearchResult Row,int Batch)> rows)=>
+            rows.OrderBy(r=>r.Batch).ThenBy(r=>Rank(r.Row)).Select(r=>r.Row).ToList();
         if(_searchType=="Album")return Ordered(Albums());
         if(_searchType=="Playlist")return Ordered(Playlists());
         if(_searchType=="Artisti")return Ordered(Artists());
-        if(blank)return songs.Take(50).Select(t=>new SearchResult(Track:t)).ToList();
+        if(blank)return songs.Take(100).Select(t=>new SearchResult(Track:t)).ToList();
 
         // Preserve catalog order within each relevance band. Give an exact song
         // first place over same-name collections and keep the mix varied.
         var ranked=new List<(SearchResult Row,int Match,int Order)>();
+        var included=new HashSet<string>(StringComparer.Ordinal);
         void Add(IEnumerable<SearchResult> group,int cap,int start,int stride)
         {
             int rank=start;
             foreach(var row in group.Take(cap))
             {
+                if(!included.Add(row.Id))continue;
                 ranked.Add((row,Rank(row),rank));
                 rank+=stride;
             }
         }
-        Add(songs.Select(t=>new SearchResult(Track:t)),12,0,3);
-        Add(Ordered(Artists()),5,4,9);
-        Add(Ordered(Albums()),6,5,7);
-        Add(Ordered(Playlists()),7,7,5);
-        return ranked.OrderBy(r=>r.Match).ThenBy(r=>r.Order).Select(r=>r.Row).ToList();
+        var songRows=songs.Select(t=>new SearchResult(Track:t)).ToList();
+        Add(songRows,24,0,3);
+        Add(Ordered(Artists()),8,4,9);
+        Add(Ordered(Albums()),10,5,7);
+        Add(Ordered(Playlists()),10,7,5);
+        var result=ranked.OrderBy(r=>r.Match).ThenBy(r=>r.Order).Select(r=>r.Row).ToList();
+        foreach(var row in songRows)
+            if(included.Add(row.Id))result.Add(row);
+        return result;
     }
 }

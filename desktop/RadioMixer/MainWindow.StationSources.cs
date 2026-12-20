@@ -13,6 +13,11 @@ public partial class MainWindow
     private readonly Dictionary<string,DateTimeOffset> _stationChecks=[];
     private readonly HashSet<string> _stationRepairs=[];
     private readonly Dictionary<string,string> _publicRevisions=[];
+    private readonly Dictionary<string,string> _lastMirroredStationHash=new(StringComparer.Ordinal);
+    private readonly HashSet<string> _pendingTidalMirrorAfterLibrary=new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _pendingSpotifyMirrorAfterLibrary=new(StringComparer.Ordinal);
+    private readonly HashSet<(int ProfileRev,int TidalRev,string StationId)> _startupReconciledTidalStations=[];
+    private readonly HashSet<(int ProfileRev,int SpotifyRev,string StationId)> _startupReconciledSpotifyStations=[];
     private long _tidalMirrorSyncCounter;
     private readonly Dictionary<string,long> _tidalMirrorSyncSeq=new(StringComparer.OrdinalIgnoreCase);
     private bool _checkingStations;
@@ -44,31 +49,154 @@ public partial class MainWindow
         if(!TidalLinked)return null;
         var legacy=Store.Prefs.TidalMirrors.FirstOrDefault(e=>e.Value==stationId).Key;
         if(legacy==null)return null;
-        if(legacy=="favorites")
+        if(string.Equals(legacy,"favorites",StringComparison.OrdinalIgnoreCase))
         {
-            bool hasAnyScopedFav=Store.Prefs.StationSources.Values.Any(s=>s is {IsPublic:false} && s.PlaylistId=="favorites" && s.Profile==apiKey);
+            bool hasAnyScopedFav=Store.Prefs.StationSources.Values.Any(s=>s is {IsPublic:false} &&
+                string.Equals(s.PlaylistId,"favorites",StringComparison.OrdinalIgnoreCase) && s.Profile==apiKey);
             if(hasAnyScopedFav)return null;
             return new(legacy,apiKey,AccountKey(_tidal),false);
         }
-        return _tidalLibrary.Any(m=>m.Id==legacy)
+        return _tidalLibrary.Any(m=>string.Equals(m.Id,legacy,StringComparison.OrdinalIgnoreCase))
             ? new(legacy,apiKey,AccountKey(_tidal),false) : null;
     }
 
     private string? FindMirroredMixerPlaylistId(string tidalId)
     {
         var scoped=Store.Prefs.StationSources
-            .Where(pair=>pair.Value is {IsPublic:false} entry && entry.PlaylistId==tidalId && SourceOf(pair.Key)==entry)
+            .Where(pair=>pair.Value is {IsPublic:false} entry &&
+                string.Equals(entry.PlaylistId,tidalId,StringComparison.OrdinalIgnoreCase) &&
+                SourceOf(pair.Key)==entry)
             .OrderByDescending(pair=>OnWheel(pair.Key))
+            .ThenByDescending(pair=>Store.Stations.Any(s=>s.Id==pair.Key))
             .Select(pair=>pair.Key)
             .FirstOrDefault();
         if(scoped!=null)return scoped;
-        if(!Store.Prefs.TidalMirrors.TryGetValue(tidalId,out var id))return null;
+        var legacyPair=Store.Prefs.TidalMirrors
+            .FirstOrDefault(pair=>string.Equals(pair.Key,tidalId,StringComparison.OrdinalIgnoreCase));
+        if(string.IsNullOrEmpty(legacyPair.Value))return null;
+        string id=legacyPair.Value;
         if(Store.Prefs.StationSources.ContainsKey(id))return null;
-        return SourceOf(id) is {IsPublic:false} source && source.PlaylistId==tidalId?id:null;
+        return SourceOf(id) is {IsPublic:false} source &&
+            string.Equals(source.PlaylistId,tidalId,StringComparison.OrdinalIgnoreCase) ? id : null;
+    }
+
+    private List<string> FindAllMirroredMixerPlaylistIds(string tidalId)
+    {
+        var found=new List<string>();
+        var seen=new HashSet<string>(StringComparer.Ordinal);
+        foreach(var pair in Store.Prefs.StationSources
+            .Where(pair=>pair.Value is {IsPublic:false} entry &&
+                string.Equals(entry.PlaylistId,tidalId,StringComparison.OrdinalIgnoreCase) &&
+                SourceOf(pair.Key)==entry && OnWheel(pair.Key))
+            .OrderByDescending(pair=>Store.Stations.Any(s=>s.Id==pair.Key)))
+        {
+            if(seen.Add(pair.Key))found.Add(pair.Key);
+        }
+        foreach(var pair in Store.Prefs.TidalMirrors
+            .Where(pair=>string.Equals(pair.Key,tidalId,StringComparison.OrdinalIgnoreCase) &&
+                !Store.Prefs.StationSources.ContainsKey(pair.Value) && OnWheel(pair.Value)))
+        {
+            if(SourceOf(pair.Value) is {IsPublic:false} src &&
+               string.Equals(src.PlaylistId,tidalId,StringComparison.OrdinalIgnoreCase) &&
+               seen.Add(pair.Value))
+                found.Add(pair.Value);
+        }
+        return found;
+    }
+
+    private bool HasStoredTidalBinding(string tidalId)
+    {
+        if(!GameIntegrationEnabled || string.IsNullOrEmpty(tidalId) || !TidalLinked || _tidal is not {UsesV2:false})return false;
+        string apiKey=AccountKey(_api);
+        string tidalKey=AccountKey(_tidal);
+        if(apiKey.Length==0 || tidalKey.Length==0)return false;
+        foreach(var (sid,src) in Store.Prefs.StationSources)
+            if(src is {IsPublic:false} && src.Profile==apiKey && src.TidalProfile==tidalKey &&
+               string.Equals(src.PlaylistId,tidalId,StringComparison.OrdinalIgnoreCase) && OnWheel(sid))
+                return true;
+        foreach(var (legacyId,sid) in Store.Prefs.TidalMirrors)
+            if(string.Equals(legacyId,tidalId,StringComparison.OrdinalIgnoreCase) &&
+               !Store.Prefs.StationSources.ContainsKey(sid) && OnWheel(sid))
+                return true;
+        return false;
+    }
+
+    private bool IsStationDataAligned(string stationId,IReadOnlyList<Track> expectedSongs)
+    {
+        if(!_stationData.TryGetValue(stationId,out var cached))return false;
+        if(cached.Tracks.Count!=cached.Total || cached.Total!=expectedSongs.Count)return false;
+        for(int i=0;i<expectedSongs.Count;i++)
+            if(cached.Tracks[i].Id!=expectedSongs[i].Id)return false;
+        return true;
+    }
+
+    private void OnLibraryLoaded() => ReconcileLinkedStationsIfReady();
+
+    private void ReconcileLinkedStationsIfReady()
+    {
+        if(!GameIntegrationEnabled || _shutting || !_api.SignedIn || _api.Personal || _api.UsesV2 ||
+           WaitingForLibrary || LibraryReadFailed || _library.Count==0 ||
+           (_isolated && !_api.InjectedTransport))return;
+
+        if(TidalLinked && _tidal is {SignedIn:true,UsesV2:false})
+            ReconcileTidalLinkedStations();
+        if(SpotifyLinked && _api.CanSearchCatalog && SpotifyAccountKey().Length>0)
+            ReconcileSpotifyLinkedStations();
+    }
+
+    private void ReconcileTidalLinkedStations()
+    {
+        if(_pendingTidalMirrorAfterLibrary.Count>0)
+        {
+            foreach(var pendingId in _pendingTidalMirrorAfterLibrary.ToList())
+            {
+                if(string.Equals(pendingId,"favorites",StringComparison.OrdinalIgnoreCase))
+                {
+                    if(!_tidalFavoritesHydrated || _tidalFavoriteWriteCount>0)continue;
+                    _pendingTidalMirrorAfterLibrary.Remove(pendingId);
+                    Run(()=>AutoSyncMirroredStationAsync("favorites",Mix.FavoritesMirrorTitle,[.._tidalFavoriteTracks]),true);
+                }
+                else if(_tidalHydratedIds.Contains(pendingId) &&
+                        _tidalLibrary.FirstOrDefault(m=>string.Equals(m.Id,pendingId,StringComparison.OrdinalIgnoreCase)) is {} pl)
+                {
+                    if(_tidal!=null && _playlistWrites.Contains((_tidal,pl.Id)))continue;
+                    _pendingTidalMirrorAfterLibrary.Remove(pendingId);
+                    Run(()=>AutoSyncMirroredStationAsync(pl.Id,pl.Title,[..pl.Tracks]),true);
+                }
+            }
+        }
+
+        foreach(var station in Store.Stations.Concat(Store.Prefs.DisabledStations).ToList())
+        {
+            if(SourceOf(station.Id) is not {IsPublic:false} src)continue;
+            var key=(_profileRevision,_tidalRevision,station.Id);
+            if(_startupReconciledTidalStations.Contains(key))continue;
+            if(string.Equals(src.PlaylistId,"favorites",StringComparison.OrdinalIgnoreCase))
+            {
+                if(!_tidalFavoritesHydrated || _tidalFavoriteWriteCount>0)continue;
+                _startupReconciledTidalStations.Add(key);
+                var songs=RadioSongs(_tidalFavoriteTracks);
+                if(IsStationDataAligned(station.Id,songs))continue;
+                Run(()=>AutoSyncMirroredStationAsync("favorites",Mix.FavoritesMirrorTitle,[.._tidalFavoriteTracks]),true);
+            }
+            else
+            {
+                if(!_tidalHydratedIds.Contains(src.PlaylistId) ||
+                   _tidalLibrary.FirstOrDefault(m=>string.Equals(m.Id,src.PlaylistId,StringComparison.OrdinalIgnoreCase)) is not {} pl)
+                    continue;
+                if(_tidal!=null && _playlistWrites.Contains((_tidal,pl.Id)))continue;
+                _startupReconciledTidalStations.Add(key);
+                var songs=RadioSongs(pl.Tracks);
+                if(IsStationDataAligned(station.Id,songs))continue;
+                Run(()=>AutoSyncMirroredStationAsync(pl.Id,pl.Title,[..pl.Tracks]),true);
+            }
+        }
     }
 
     private string? PublicStationId(string id)=>Store.Prefs.StationSources
-        .Where(pair=>pair.Value is {IsPublic:true} entry && entry.PlaylistId==id && SourceOf(pair.Key)==entry)
+        .Where(pair=>pair.Value is {IsPublic:true} entry &&
+            string.Equals(entry.PlaylistId,id,StringComparison.OrdinalIgnoreCase) &&
+            SourceOf(pair.Key)==entry)
         .OrderByDescending(pair=>OnWheel(pair.Key))
         .Select(pair=>pair.Key)
         .FirstOrDefault();
@@ -103,12 +231,15 @@ public partial class MainWindow
         var source=SourceOf(id);
         if(source==null)return LinkedSpotifyPlaylist(id);
         if(source.IsPublic)return new(source.PlaylistId,StationTitle(id),"",0,[],ListKind.PublicPlaylist);
-        return source.PlaylistId=="favorites"?CurrentTidalFavoritesMix():_tidalLibrary.FirstOrDefault(m=>m.Id==source.PlaylistId);
+        return string.Equals(source.PlaylistId,"favorites",StringComparison.OrdinalIgnoreCase)
+            ? CurrentTidalFavoritesMix()
+            : _tidalLibrary.FirstOrDefault(m=>string.Equals(m.Id,source.PlaylistId,StringComparison.OrdinalIgnoreCase));
     }
 
     private void CheckCollections(bool activated)
     {
         if(!_ready || _shutting || _isolated)return;
+        ReconcileLinkedStationsIfReady();
         if(TidalLinked)Run(()=>SyncTidalExternalChangesAsync(activated),true);
         if(activated && SpotifyLinked)Run(()=>SyncSpotifyExternalChangesAsync(true),true);
         if(GameIntegrationEnabled && _api.SignedIn && !_api.Personal && !_api.UsesV2)Run(()=>PollStationSources(activated),true);
@@ -122,19 +253,31 @@ public partial class MainWindow
         _stationChecks.Clear();
         _publicRevisions.Clear();
         _lastMirroredHash.Clear();
+        _lastMirroredStationHash.Clear();
+        _startupReconciledTidalStations.Clear();
+        _startupReconciledSpotifyStations.Clear();
         foreach(var station in Store.Stations.Concat(Store.Prefs.DisabledStations))
             if(SourceOf(station.Id) is {IsPublic:false})_stationRepairs.Add(station.Id);
         if(_ready && !_isolated && _api.SignedIn && !_api.Personal && !_api.UsesV2)
+        {
+            ReconcileLinkedStationsIfReady();
             Run(()=>PollStationSources(true),true);
+        }
     }
 
     // A provider write may already have succeeded. Recover by re-reading
     // the whole source, never by repeating an add/delete on that account.
     private void QueueMirrorCheck(string sourceId)
     {
-        if(!GameIntegrationEnabled || FindMirroredMixerPlaylistId(sourceId) is not {} id || !OnWheel(id))return;
+        if(!GameIntegrationEnabled)return;
+        var ids=FindAllMirroredMixerPlaylistIds(sourceId);
+        if(ids.Count==0)return;
         _lastMirroredHash.Remove(sourceId);
-        if(_stationRepairs.Add(id))_stationChecks.Remove(id);
+        foreach(var id in ids)
+        {
+            _lastMirroredStationHash.Remove(id);
+            if(_stationRepairs.Add(id))_stationChecks.Remove(id);
+        }
     }
 
     // At most one lightweight check per tick. The game already polls direct
@@ -149,27 +292,46 @@ public partial class MainWindow
         bool Due(string key)
         {
             var source=SourceOf(key);
+            var spSource=source==null ? SpotifySourceOf(key) : null;
             bool owned=OwnRadioList(key);
             bool repair=source is {IsPublic:false} && _stationRepairs.Contains(key);
-            if(_playlistWrites.Contains((_api,key)) || source==null && IsRadioCopy(key))return false;
+            if(_playlistWrites.Contains((_api,key)) || (source==null && spSource==null && IsRadioCopy(key)))return false;
             if(source is {IsPublic:false} && (_tidal is not {UsesV2:false} tidal ||
                _playlistWrites.Contains((tidal,source.PlaylistId)) || LinkedPlaylist(key)==null ||
-               source.PlaylistId=="favorites" && (!repair || _tidalFavoriteWriteCount!=0)))return false;
-            int interval=repair?30:owned && source is not {IsPublic:true}?(activated?90:300):(activated?15:60);
+               (string.Equals(source.PlaylistId,"favorites",StringComparison.OrdinalIgnoreCase) &&
+                (_tidalFavoriteWriteCount!=0 || _tidalFavoritesRefreshing))))return false;
+            if(spSource!=null && (!SpotifyLinked || _spotifyClient==null || !_api.CanSearchCatalog ||
+               _spotifyConnecting || _spotifyLoading || _spotifyMirrorSyncInFlight.Contains(spSource.PlaylistId) ||
+               (spSource.PlaylistId==SpotifyFavoritesId
+                   ? (_spotifyLikedWriteCount!=0 || _spotifyLikedSyncBusy)
+                   : (_spotifyPlaylistWrites.Contains(spSource.PlaylistId) || _spotifyPlaylistRefreshInFlight.Contains(spSource.PlaylistId)))))
+                return false;
+            int interval=repair?30
+                : spSource!=null?(activated?120:300)
+                : source is {IsPublic:false} && string.Equals(source.PlaylistId,"favorites",StringComparison.OrdinalIgnoreCase)?300
+                : owned && source is not {IsPublic:true}?(activated?90:300)
+                : (activated?15:60);
             return (now-_stationChecks.GetValueOrDefault(key)).TotalSeconds>=interval;
         }
         var id=Store.Stations.Concat(Store.Prefs.DisabledStations).Select(s=>s.Id).Where(Format.MixerId).Where(Due)
             .OrderByDescending(_stationRepairs.Contains).ThenBy(key=>_stationChecks.GetValueOrDefault(key)).FirstOrDefault();
         if(id==null)return;
         var link=SourceOf(id);
+        var spLink=link==null ? SpotifySourceOf(id) : null;
         _stationChecks[id]=now;
         _checkingStations=true;
         var api=_api;
-        var profile=(_profileRevision,_tidalRevision);
-        bool Valid()=>!token.IsCancellationRequested && !_shutting && ReferenceEquals(api,_api) && api.SignedIn && profile==(_profileRevision,_tidalRevision)
-            && OnWheel(id) && SourceOf(id)==link;
+        var profile=(_profileRevision,_tidalRevision,_spotifyRevision);
+        bool Valid()=>!token.IsCancellationRequested && !_shutting && ReferenceEquals(api,_api) && api.SignedIn &&
+            profile==(_profileRevision,_tidalRevision,_spotifyRevision) &&
+            OnWheel(id) && SourceOf(id)==link && (link!=null || SpotifySourceOf(id)==spLink);
         try
         {
+            if(spLink!=null)
+            {
+                await PollLinkedSpotifyStationAsync(id,spLink,token);
+                return;
+            }
             if(link==null)
             {
                 var old=_stationData.GetValueOrDefault(id);
@@ -196,6 +358,7 @@ public partial class MainWindow
                     // A previous hash describes the source only. The radio copy
                     // could be older or an interrupted multi-page upload.
                     _lastMirroredHash.Remove(list.Id);
+                    _lastMirroredStationHash.Remove(id);
                     ApplyHydratedTidalPlaylist(refreshed,true);
                 }
                 return;
@@ -234,6 +397,7 @@ public partial class MainWindow
         prefs.StationSources[stationId]=new(source.Id,AccountKey(_api),shared?"":AccountKey(_tidal),shared,keepCustom);
         if(!shared && (!prefs.TidalMirrors.TryGetValue(source.Id,out var existingMirror) || existingMirror==stationId))
             prefs.TidalMirrors[source.Id]=stationId;
+        _lastMirroredStationHash.Remove(stationId);
         _stationChecks.Remove(stationId);
         _publicRevisions.Remove(stationId);
         PersistStationBinding();
@@ -304,6 +468,7 @@ public partial class MainWindow
     {
         if(!GameIntegrationEnabled)return;
         CacheMix(saved);
+        if(OnWheel(saved.Id))Store.Snapshot[saved.Id]=saved;
         ShowStations();
         if(_page==Page.Stations)StationsPage();
         if(_page==Page.Playlist && SamePlaylist(_activeList,saved) && _readingPlaylist==null)
@@ -315,6 +480,72 @@ public partial class MainWindow
 
     private static List<Track> RadioSongs(IEnumerable<Track> songs)=>songs
         .Where(t=>t.Id>0 && !t.SpatialOnly && !t.Unavailable).DistinctBy(t=>t.Id).ToList();
+
+    internal enum StationDiffKind { NoOp, RenameOnly, IncrementalAppend, IncrementalRemove, FullSnapshot }
+
+    internal readonly record struct StationDiffPlan(
+        StationDiffKind Kind,
+        IReadOnlyList<Track> AddedTracks,
+        IReadOnlyList<Track> RemovedTracks);
+
+    internal static StationDiffPlan PlanStationDiff(
+        Mix existing,string title,IReadOnlyList<Track> songs,
+        bool inRepair,bool allowSingleDelete)
+    {
+        bool sameOrder=existing.Total==songs.Count &&
+            existing.Tracks.Count==songs.Count &&
+            existing.Tracks.Select(t=>t.Id).SequenceEqual(songs.Select(t=>t.Id));
+        if(sameOrder)
+        {
+            return existing.Title==title
+                ? new(StationDiffKind.NoOp,[],[])
+                : new(StationDiffKind.RenameOnly,[],[]);
+        }
+
+        if(inRepair || existing.Title!=title || existing.Total!=existing.Tracks.Count || songs.Count>10000)
+            return new(StationDiffKind.FullSnapshot,[],[]);
+
+        // Pure tail append on large stations (>= 100 tracks): append via POST /tracks
+        // instead of truncating the live station down to 100 tracks via PATCH.
+        if(existing.Total>=MixerApi.MaxPlaylistWriteBatch && songs.Count>existing.Total)
+        {
+            bool prefixMatches=true;
+            for(int i=0;i<existing.Tracks.Count;i++)
+            {
+                if(existing.Tracks[i].Id!=songs[i].Id){prefixMatches=false;break;}
+            }
+            if(prefixMatches)
+            {
+                var added=new List<Track>(songs.Count-existing.Total);
+                for(int i=existing.Total;i<songs.Count;i++)added.Add(songs[i]);
+                return new(StationDiffKind.IncrementalAppend,added,[]);
+            }
+        }
+
+        // Order-preserving deletion:
+        // - 1 track on TIDAL non-favorites of any size (preserves single-DELETE semantics)
+        // - 1..5 tracks on large (> 100 tracks) stations to avoid rewriting hundreds of tracks
+        if(existing.Total>songs.Count)
+        {
+            int delta=existing.Total-songs.Count;
+            bool allowed=(allowSingleDelete && delta==1) ||
+                (existing.Total>MixerApi.MaxPlaylistWriteBatch && delta<=5);
+            if(allowed)
+            {
+                var removed=new List<Track>(delta);
+                int s=0;
+                for(int e=0;e<existing.Tracks.Count;e++)
+                {
+                    if(s<songs.Count && existing.Tracks[e].Id==songs[s].Id) s++;
+                    else removed.Add(existing.Tracks[e]);
+                }
+                if(s==songs.Count && removed.Count==delta)
+                    return new(StationDiffKind.IncrementalRemove,[],removed);
+            }
+        }
+
+        return new(StationDiffKind.FullSnapshot,[],[]);
+    }
 
     private async Task<Mix> StationSnapshotAsync(MixerApi api,string? station,string title,List<Track> songs,CancellationToken ct,Action<int,int>? onProgress=null)
     {
@@ -329,27 +560,68 @@ public partial class MainWindow
                 (Store.Prefs.StationSources.TryGetValue(station,out var ts) && ts is {CustomTitle:true}) ||
                 (Store.Prefs.SpotifySources.TryGetValue(station,out var ss) && ss is {CustomTitle:true});
             bool keepTitle=hasCustomTitle ||
-                FindMirroredMixerPlaylistId("favorites")==station ||
-                FindMirroredSpotifyMixerId(SpotifyFavoritesId)==station;
+                FindAllMirroredMixerPlaylistIds("favorites").Contains(station) ||
+                FindAllMirroredSpotifyMixerIds(SpotifyFavoritesId).Contains(station);
             var existing=await api.MixerList(station,ct);
             ct.ThrowIfCancellationRequested();
             if(!GameIntegrationEnabled || _shutting || !ReferenceEquals(api,_api) || !OwnRadioList(station))throw new OperationCanceledException();
             if(keepTitle)title=existing.Title;
-            if(existing.Total==songs.Count && existing.Tracks.Select(t=>t.Id).SequenceEqual(songs.Select(t=>t.Id)))
-                return existing.Title==title ? existing : await api.Change(station,title,null,false,ct);
-            // A repair must not repeat a rejected single-track operation.
-            // Favorites are a virtual list and use their full ordered snapshot.
-            if(existing.Title==title && existing.Total==existing.Tracks.Count && existing.Total==songs.Count+1 &&
-               !_stationRepairs.Contains(station) && SourceOf(station) is {IsPublic:false,PlaylistId:not "favorites"})
-                return await UpdateStationTracks(api,existing,songs,ct,onProgress);
+            bool allowSingleDelete=SourceOf(station) is {IsPublic:false} src &&
+                !string.Equals(src.PlaylistId,"favorites",StringComparison.OrdinalIgnoreCase);
+            var plan=PlanStationDiff(existing,title,songs,_stationRepairs.Contains(station),allowSingleDelete);
+            switch(plan.Kind)
+            {
+                case StationDiffKind.NoOp:
+                    return existing;
+                case StationDiffKind.RenameOnly:
+                    return await api.Change(station,title,null,false,ct);
+                case StationDiffKind.IncrementalAppend:
+                {
+                    var appended=await api.AddTracksBatch(station,plan.AddedTracks,ct);
+                    ct.ThrowIfCancellationRequested();
+                    if(!GameIntegrationEnabled || _shutting || !ReferenceEquals(api,_api) || !OwnRadioList(station))
+                        throw new OperationCanceledException();
+                    if(appended.Id==station && appended.Total==songs.Count &&
+                        appended.Tracks.Select(t=>t.Id).SequenceEqual(songs.Select(t=>t.Id)))
+                    {
+                        onProgress?.Invoke(songs.Count,songs.Count);
+                        return appended;
+                    }
+                    break;
+                }
+                case StationDiffKind.IncrementalRemove:
+                {
+                    if(plan.RemovedTracks.Count==1 && allowSingleDelete)
+                        return await UpdateStationTracks(api,existing,songs,ct,onProgress);
+                    Mix saved=existing;
+                    foreach(var removed in plan.RemovedTracks)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        saved=await api.Change(station,null,removed,true,ct);
+                    }
+                    if(saved.Id==station && saved.Total==songs.Count &&
+                        saved.Tracks.Select(t=>t.Id).SequenceEqual(songs.Select(t=>t.Id)))
+                    {
+                        onProgress?.Invoke(songs.Count,songs.Count);
+                        return saved;
+                    }
+                    throw new HumanError(Loc.T("PlaylistCheckIncompleteTryAgain"));
+                }
+            }
         }
         return await api.SaveStationCopy(station,title,songs,ct,onProgress);
     }
 
     private async Task AutoSyncMirroredStationAsync(string tidalId,string tidalTitle,IReadOnlyList<Track> tidalTracks)
     {
-        if(!GameIntegrationEnabled || _shutting || _isolated && !_api.InjectedTransport || _tidal is not {SignedIn:true,UsesV2:false} tidal ||
-           FindMirroredMixerPlaylistId(tidalId) is not {} id || !OnWheel(id))return;
+        if(!GameIntegrationEnabled || _shutting || _isolated && !_api.InjectedTransport || _tidal is not {SignedIn:true,UsesV2:false} tidal)return;
+        if(_library.Count==0 && HasStoredTidalBinding(tidalId))
+        {
+            _pendingTidalMirrorAfterLibrary.Add(tidalId);
+            return;
+        }
+        var targetIds=FindAllMirroredMixerPlaylistIds(tidalId).Where(OnWheel).ToList();
+        if(targetIds.Count==0)return;
         var token=GameIntegrationToken;
         bool isFav=string.Equals(tidalId,"favorites",StringComparison.OrdinalIgnoreCase);
         if(isFav ? (!_tidalFavoritesHydrated || _tidalFavoriteWriteCount>0) : !_tidalHydratedIds.Contains(tidalId))return;
@@ -362,25 +634,36 @@ public partial class MainWindow
         if(tidalTracks.Count>0 && songs.Count==0)return;
         string hash=MirrorFingerprint(tidalTitle,songs);
         bool Current()=>!token.IsCancellationRequested && !_shutting && revision==(_profileRevision,_tidalRevision) &&
-            ReferenceEquals(api,_api) && ReferenceEquals(tidal,_tidal) && OnWheel(id) &&
-            FindMirroredMixerPlaylistId(tidalId)==id &&
+            ReferenceEquals(api,_api) && ReferenceEquals(tidal,_tidal) &&
             _tidalMirrorSyncSeq.GetValueOrDefault(tidalId)==syncSeq &&
             !(isFav ? (_tidalFavoriteWriteCount>0 || favVer!=_tidalFavoriteMutationVersion) : _playlistWrites.Contains((tidal,tidalId)));
         await _mirrorWriter.WaitAsync(token);
         try
         {
             if(!Current())return;
-            if(_lastMirroredHash.GetValueOrDefault(tidalId)==hash && !_stationRepairs.Contains(id) &&
-                _stationData.TryGetValue(id,out var cached) && cached.Total==songs.Count &&
-                cached.Tracks.Select(t=>t.Id).SequenceEqual(songs.Select(t=>t.Id)))return;
-            var saved=await StationSnapshotAsync(api,id,tidalTitle,songs,token);
-            if(!Current())return;
-            if(!Store.Prefs.StationSources.ContainsKey(id))
-                BindSource(id,new Mix(tidalId,tidalTitle,"",songs.Count,songs,ListKind.Personal));
-            _lastMirroredHash[tidalId]=hash;
-            _stationRepairs.Remove(id);
-            _stationChecks[id]=DateTimeOffset.UtcNow;
-            PresentStation(saved);
+            foreach(string id in targetIds)
+            {
+                if(!Current())return;
+                if(!OnWheel(id) || !FindAllMirroredMixerPlaylistIds(tidalId).Contains(id))continue;
+                bool hashMatches=_lastMirroredHash.GetValueOrDefault(tidalId)==hash &&
+                    (_lastMirroredStationHash.GetValueOrDefault(id)==hash || targetIds.Count==1);
+                if(hashMatches && !_stationRepairs.Contains(id) && IsStationDataAligned(id,songs))
+                {
+                    _lastMirroredStationHash[id]=hash;
+                    _startupReconciledTidalStations.Add((_profileRevision,_tidalRevision,id));
+                    continue;
+                }
+                var saved=await StationSnapshotAsync(api,id,tidalTitle,songs,token);
+                if(!Current())return;
+                if(!Store.Prefs.StationSources.ContainsKey(id))
+                    BindSource(id,new Mix(tidalId,tidalTitle,"",songs.Count,songs,ListKind.Personal));
+                _lastMirroredStationHash[id]=hash;
+                _stationRepairs.Remove(id);
+                _stationChecks[id]=DateTimeOffset.UtcNow;
+                _startupReconciledTidalStations.Add((_profileRevision,_tidalRevision,id));
+                PresentStation(saved);
+            }
+            if(Current())_lastMirroredHash[tidalId]=hash;
         }
         catch
         {
@@ -392,39 +675,66 @@ public partial class MainWindow
 
     private async Task SyncTidalTrackToMirrorAsync(string tidalId,string? tidalTitle,Track track,bool remove)
     {
-        if(!GameIntegrationEnabled || _shutting || FindMirroredMixerPlaylistId(tidalId) is not {} id || !OnWheel(id) || _tidal is not {UsesV2:false})return;
+        if(!GameIntegrationEnabled || _shutting || _tidal is not {UsesV2:false})return;
+        if(_library.Count==0 && HasStoredTidalBinding(tidalId))
+        {
+            _pendingTidalMirrorAfterLibrary.Add(tidalId);
+            return;
+        }
+        var targetIds=FindAllMirroredMixerPlaylistIds(tidalId).Where(OnWheel).ToList();
+        if(targetIds.Count==0)return;
         var token=GameIntegrationToken;
         var api=_api;
         var revision=(_profileRevision,_tidalRevision);
         _tidalMirrorSyncSeq[tidalId]=++_tidalMirrorSyncCounter;
-        bool Current()=>!token.IsCancellationRequested && !_shutting && revision==(_profileRevision,_tidalRevision) && ReferenceEquals(api,_api) &&
-            OnWheel(id) && FindMirroredMixerPlaylistId(tidalId)==id;
+        bool Current()=>!token.IsCancellationRequested && !_shutting && revision==(_profileRevision,_tidalRevision) && ReferenceEquals(api,_api);
         await _mirrorWriter.WaitAsync(token);
         try
         {
             if(!Current())return;
             _tidalMirrorSyncSeq[tidalId]=++_tidalMirrorSyncCounter;
             _lastMirroredHash.Remove(tidalId);
-            _stationChecks.Remove(id);
+            foreach(string id in targetIds)
+            {
+                _lastMirroredStationHash.Remove(id);
+                _stationChecks.Remove(id);
+            }
             if(!remove && (track.SpatialOnly || track.Unavailable))return;
-            var saved=await api.Change(id,null,track,remove,token);
-            if(!Current())return;
-            if(saved.Id!=id || saved.Total!=saved.Tracks.Count || saved.Tracks.Any(t=>t.Id==track.Id)==remove)
+            bool allVerified=true;
+            string? alignedHash=null;
+            foreach(string id in targetIds)
             {
-                QueueMirrorCheck(tidalId);
-                return;
-            }
-            PresentStation(saved);
-            if(_tidalHydratedIds.Contains(tidalId) && LinkedPlaylist(id) is {Kind:ListKind.Personal} source)
-            {
-                if(!saved.Tracks.Select(t=>t.Id).SequenceEqual(RadioSongs(source.Tracks).Select(t=>t.Id)))
-                    QueueMirrorCheck(tidalId);
-                else
+                if(!Current())return;
+                if(!OnWheel(id) || !FindAllMirroredMixerPlaylistIds(tidalId).Contains(id))continue;
+                var saved=await api.Change(id,null,track,remove,token);
+                if(!Current())return;
+                if(saved.Id!=id || saved.Total!=saved.Tracks.Count || saved.Tracks.Any(t=>t.Id==track.Id)==remove)
                 {
-                    _stationRepairs.Remove(id);
-                    _stationChecks[id]=DateTimeOffset.UtcNow;
+                    allVerified=false;
+                    QueueMirrorCheck(tidalId);
+                    continue;
                 }
+                PresentStation(saved);
+                if(_tidalHydratedIds.Contains(tidalId) && LinkedPlaylist(id) is {Kind:ListKind.Personal} source)
+                {
+                    var expectedSongs=RadioSongs(source.Tracks);
+                    if(!saved.Tracks.Select(t=>t.Id).SequenceEqual(expectedSongs.Select(t=>t.Id)))
+                    {
+                        allVerified=false;
+                        QueueMirrorCheck(tidalId);
+                    }
+                    else
+                    {
+                        alignedHash=MirrorFingerprint(source.Title,expectedSongs);
+                        _lastMirroredStationHash[id]=alignedHash;
+                        _stationRepairs.Remove(id);
+                        _stationChecks[id]=DateTimeOffset.UtcNow;
+                        _startupReconciledTidalStations.Add((_profileRevision,_tidalRevision,id));
+                    }
+                }
+                else allVerified=false;
             }
+            if(allVerified && alignedHash!=null && Current())_lastMirroredHash[tidalId]=alignedHash;
         }
         catch
         {
@@ -436,22 +746,36 @@ public partial class MainWindow
 
     private async Task SyncTidalRenameToMirrorAsync(string tidalId,string oldTitle,string newTitle)
     {
-        if(!GameIntegrationEnabled || _shutting || FindMirroredMixerPlaylistId(tidalId) is not {} id || !OnWheel(id))return;
+        if(!GameIntegrationEnabled || _shutting)return;
+        if(_library.Count==0 && HasStoredTidalBinding(tidalId))
+        {
+            _pendingTidalMirrorAfterLibrary.Add(tidalId);
+            return;
+        }
+        var targetIds=FindAllMirroredMixerPlaylistIds(tidalId)
+            .Where(id=>OnWheel(id) && !(Store.Prefs.StationSources.TryGetValue(id,out var src) && src is {CustomTitle:true}))
+            .ToList();
+        if(targetIds.Count==0)return;
         var token=GameIntegrationToken;
-        if(Store.Prefs.StationSources.TryGetValue(id,out var src) && src is {CustomTitle:true})return;
         var api=_api;
         var revision=(_profileRevision,_tidalRevision);
         _tidalMirrorSyncSeq[tidalId]=++_tidalMirrorSyncCounter;
         bool Current()=>!token.IsCancellationRequested && !_shutting && revision==(_profileRevision,_tidalRevision) &&
-            ReferenceEquals(api,_api) && OnWheel(id) && FindMirroredMixerPlaylistId(tidalId)==id;
+            ReferenceEquals(api,_api);
         await _mirrorWriter.WaitAsync(token);
         try
         {
             if(!Current())return;
             _tidalMirrorSyncSeq[tidalId]=++_tidalMirrorSyncCounter;
             _lastMirroredHash.Remove(tidalId);
-            var saved=await api.Change(id,newTitle,null,false,token);
-            if(Current())PresentStation(saved);
+            foreach(string id in targetIds)
+            {
+                if(!Current())return;
+                if(!OnWheel(id) || !FindAllMirroredMixerPlaylistIds(tidalId).Contains(id))continue;
+                _lastMirroredStationHash.Remove(id);
+                var saved=await api.Change(id,newTitle,null,false,token);
+                if(Current())PresentStation(saved);
+            }
         }
         finally{_mirrorWriter.Release();}
     }
@@ -527,10 +851,13 @@ public partial class MainWindow
                 BindSource(saved.Id,full,explicitTitle!=null ? true : null);
                 if(!shared)
                 {
+                    string fp=MirrorFingerprint(isFav?Mix.FavoritesMirrorTitle:full.Title,songs);
                     _tidalMirrorSyncSeq[source.Id]=++_tidalMirrorSyncCounter;
-                    _lastMirroredHash[source.Id]=MirrorFingerprint(title,songs);
+                    _lastMirroredHash[source.Id]=fp;
+                    _lastMirroredStationHash[saved.Id]=fp;
                     _stationRepairs.Remove(saved.Id);
                     _stationChecks[saved.Id]=DateTimeOffset.UtcNow;
+                    _startupReconciledTidalStations.Add((_profileRevision,_tidalRevision,saved.Id));
                     if(full.Kind==ListKind.Personal && OwnedPlaylist(full)!=null)
                         ApplyHydratedTidalPlaylist(full,true,syncRadio:false);
                 }

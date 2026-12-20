@@ -169,7 +169,11 @@ public partial class MainWindow
                 _activeList=result;
                 DrawList(result);
             }
-            if(GameIntegrationEnabled && !personal)ShowStations();
+            if(GameIntegrationEnabled && !personal)
+            {
+                if(OnWheel(result.Id))PresentStation(result);
+                else ShowStations();
+            }
             if(_page==Page.Library)LibraryPage();
             Notify(unavailable>0 ? Loc.F("CatalogBatchPartial",Format.Count(missing.Count),result.Title,unavailable)
                 : Loc.F("BatchSaved",Format.Count(missing.Count),result.Title));
@@ -200,7 +204,8 @@ public partial class MainWindow
         }
         if(GameIntegrationEnabled && personal && final!=null && Current())
         {
-            _stationChecks.Remove(FindMirroredMixerPlaylistId(final.Id)??"");
+            foreach(string sid in FindAllMirroredMixerPlaylistIds(final.Id))
+                _stationChecks.Remove(sid);
             await AutoSyncMirroredStationAsync(final.Id,final.Title,final.Tracks);
         }
     }

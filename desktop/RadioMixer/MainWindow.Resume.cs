@@ -83,7 +83,8 @@ public partial class MainWindow
             new PlaybackSession(queue, index, position, duration, playing, _repeat, _playingDjMix,
                 original?.Select(t => t.Id).ToArray(),
                 SessionPlaylist.Capture(_playbackOrigin, _playbackFavoritesAccount), _followingPlaylist?.Pages ?? _pendingPages,
-                DesktopShuffle, PlaybackSession.CaptureDuplicateDates(original), selectedSlot).Write(file);
+                DesktopShuffle, PlaybackSession.CaptureDuplicateDates(original), selectedSlot,
+                CaptureRecentShuffleIds()).Write(file);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
         {
@@ -165,6 +166,8 @@ public partial class MainWindow
                 await _radioPoll;
                 if (Interrupted()) return;
             }
+            if (GameIntegrationEnabled && _gameDetected && !_isolated)
+                resume = false;
             if (prepared != null)
             {
                 var saved = prepared.Session;
@@ -184,6 +187,7 @@ public partial class MainWindow
                     if (_playingDjMix) _djShuffle = shuffle;
                     else Store.Prefs.Shuffle = shuffle;
                 }
+                RestoreRecentShuffleIds(saved.RecentShuffleIds);
                 if (_playbackOrigin?.Kind is ListKind.Personal or ListKind.Favorites &&
                     saved.More is { Received: > 0 and <= PlaybackSession.QueueLimit, Filter.Length: <= 128 })
                     _pendingPages = saved.More;

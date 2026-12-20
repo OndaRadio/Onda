@@ -177,6 +177,19 @@ internal sealed class GameConnector : IDisposable
 
     private const uint DriveRemovable = 2;
     private const uint DriveFixed = 3;
+    private const uint ProcessQueryLimitedInformation = 0x1000;
+    private const uint ProcessCommandLineInformation = 60;
+    private const int StatusInfoLengthMismatch = unchecked((int)0xC0000004);
+    private const int StatusBufferTooSmall = unchecked((int)0xC0000023);
+    private const int StatusBufferOverflow = unchecked((int)0x80000005);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NtUnicodeString
+    {
+        public ushort Length;
+        public ushort MaximumLength;
+        public IntPtr Buffer;
+    }
 
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
@@ -185,6 +198,119 @@ internal sealed class GameConnector : IDisposable
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     private static extern uint GetDriveTypeW(string lpRootPathName);
+
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern SafeProcessHandle OpenProcess(uint dwDesiredAccess, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle, uint dwProcessId);
+
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool QueryFullProcessImageNameW(SafeProcessHandle hProcess, uint dwFlags, [Out] char[] lpExeName, ref uint lpdwSize);
+
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("ntdll.dll")]
+    private static extern int NtQueryInformationProcess(SafeProcessHandle processHandle, uint processInformationClass, IntPtr processInformation, uint processInformationLength, out uint returnLength);
+
+    internal static string? TryGetProcessImagePath(int pid)
+    {
+        if (pid <= 0) return null;
+        try
+        {
+            using SafeProcessHandle hProc = OpenProcess(ProcessQueryLimitedInformation, false, (uint)pid);
+            if (hProc.IsInvalid) return null;
+            var buffer = new char[1024];
+            uint size = (uint)buffer.Length;
+            if (!QueryFullProcessImageNameW(hProc, 0, buffer, ref size) || size == 0 || size >= buffer.Length)
+                return null;
+            return new string(buffer, 0, (int)size);
+        }
+        catch (Exception ex) when (ex is Win32Exception or IOException or InvalidOperationException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    internal static string? TryGetProcessCommandLine(int pid)
+    {
+        if (pid <= 0) return null;
+        IntPtr mem = IntPtr.Zero;
+        try
+        {
+            using SafeProcessHandle hProc = OpenProcess(ProcessQueryLimitedInformation, false, (uint)pid);
+            if (hProc.IsInvalid) return null;
+
+            uint capacity = 4096;
+            mem = Marshal.AllocHGlobal((int)capacity);
+            int status = NtQueryInformationProcess(hProc, ProcessCommandLineInformation, mem, capacity, out uint needed);
+            if ((status == StatusInfoLengthMismatch || status == StatusBufferTooSmall || status == StatusBufferOverflow) &&
+                needed > capacity && needed <= 1024u * 1024u)
+            {
+                Marshal.FreeHGlobal(mem);
+                mem = IntPtr.Zero;
+                capacity = needed;
+                mem = Marshal.AllocHGlobal((int)capacity);
+                status = NtQueryInformationProcess(hProc, ProcessCommandLineInformation, mem, capacity, out needed);
+            }
+            if (status < 0 || capacity < (uint)Marshal.SizeOf<NtUnicodeString>())
+                return null;
+
+            var us = Marshal.PtrToStructure<NtUnicodeString>(mem);
+            if (us.Buffer == IntPtr.Zero || us.Length == 0 || (us.Length & 1) != 0)
+                return null;
+
+            ulong bufStart = (ulong)mem.ToInt64();
+            ulong bufEnd = bufStart + capacity;
+            ulong strStart = (ulong)us.Buffer.ToInt64();
+            if (strStart < bufStart || strStart >= bufEnd || (bufEnd - strStart) < us.Length)
+                return null;
+
+            return Marshal.PtrToStringUni(us.Buffer, us.Length / 2);
+        }
+        catch (Exception ex) when (ex is Win32Exception or IOException or InvalidOperationException or UnauthorizedAccessException or OutOfMemoryException)
+        {
+            return null;
+        }
+        finally
+        {
+            if (mem != IntPtr.Zero) Marshal.FreeHGlobal(mem);
+        }
+    }
+
+    private static bool HasCommandLineFlagToken(string lowerCmd, string token)
+    {
+        int pos = 0;
+        while ((pos = lowerCmd.IndexOf(token, pos, StringComparison.Ordinal)) >= 0)
+        {
+            bool leftOk = pos == 0 || lowerCmd[pos - 1] is ' ' or '\t' or '"';
+            int end = pos + token.Length;
+            bool rightOk = end == lowerCmd.Length || lowerCmd[end] is ' ' or '\t' or '"' or '=';
+            if (leftOk && rightOk) return true;
+            pos = end;
+        }
+        return false;
+    }
+
+    internal static bool IsHelperOrNonGameCommandLine(string? cmdLine)
+    {
+        if (string.IsNullOrWhiteSpace(cmdLine)) return false;
+        string lower = cmdLine.ToLowerInvariant();
+        if (lower.Contains("prepare-shaders", StringComparison.Ordinal)) return true;
+        if (HasCommandLineFlagToken(lower, "--help")) return true;
+        if (HasCommandLineFlagToken(lower, "--version")) return true;
+        if (HasCommandLineFlagToken(lower, "--uninstall")) return true;
+        if (HasCommandLineFlagToken(lower, "--self-update")) return true;
+        if (lower.Contains("--type=crashpad", StringComparison.Ordinal)) return true;
+        if (lower.Contains("--type=gpu-process", StringComparison.Ordinal)) return true;
+        if (lower.Contains("--type=renderer", StringComparison.Ordinal)) return true;
+        if (lower.Contains("--type=utility", StringComparison.Ordinal)) return true;
+        if (lower.Contains("--type=zygote", StringComparison.Ordinal)) return true;
+        if (lower.Contains("crashpad-handler", StringComparison.Ordinal)) return true;
+        return false;
+    }
+
+    internal static bool IsHelperOrNonGameProcess(int pid) =>
+        IsHelperOrNonGameCommandLine(TryGetProcessCommandLine(pid));
 
     private static string ReadAssemblyMetadata(string key) =>
         typeof(GameConnector).Assembly

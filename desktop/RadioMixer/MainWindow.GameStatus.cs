@@ -9,6 +9,7 @@ public partial class MainWindow
 {
     private readonly GameConnector _connector = new();
     private bool _gameDetected, _attachingGame, _waitingForGame;
+    private string? _detectedHostExePath;
     private CancellationTokenSource? _gameProbeCts, _waitGameCts;
     private long _nextGameProbe;
     private (int State, string Language)? _gameStatusKey;
@@ -27,6 +28,8 @@ public partial class MainWindow
         if(!GameIntegrationEnabled)
         {
             _gameDetected=false;
+            _detectedHostExePath=null;
+            ClearPcToGameHandoff();
             CancelWaitForGame(notify:false);
             // Only drop the transfer. A new play request would also cancel
             // a pending desktop resume or Spotify lookup.
@@ -53,10 +56,10 @@ public partial class MainWindow
         {
             try
             {
-                var running=await Task.Run(()=>GameProcessRunning(configuredGame,probe.Token),probe.Token);
+                var detected=await Task.Run(()=>DetectRunningGameProcess(configuredGame,probe.Token),probe.Token);
                 // Ignore a snapshot taken before the last disconnection.
                 if(!probe.IsCancellationRequested && !_shutting && !_link.Connected && ReferenceEquals(handoff,_pendingGameHandoff))
-                    SetGamePresence(running);
+                    ApplyGamePresence(detected.Running,detected.HostExePath);
             }
             catch(System.ComponentModel.Win32Exception) { /* Retry at the next poll. */ }
             finally
@@ -67,9 +70,9 @@ public partial class MainWindow
         },true);
     }
 
-    private static bool GameProcessRunning(string? configuredGamePath,CancellationToken token)
+    private static (bool Running,string? HostExePath) DetectRunningGameProcess(string? configuredGamePath,CancellationToken token)
     {
-        // One system snapshot per probe, independent of the number of hosts.
+        // One system snapshot per probe, independent of the number of hosts (Tequila, Vodka, LARP, etc.).
         token.ThrowIfCancellationRequested();
         var processes=Process.GetProcesses();
         try
@@ -77,23 +80,55 @@ public partial class MainWindow
             foreach(var process in processes)
             {
                 token.ThrowIfCancellationRequested();
-                try { if(RadioLink.IsKnownOrSelectedHost(process.ProcessName,configuredGamePath))return true; }
+                try
+                {
+                    if(RadioLink.IsKnownOrSelectedHost(process.ProcessName,configuredGamePath))
+                    {
+                        if(GameConnector.IsHelperOrNonGameProcess(process.Id))continue;
+                        return (true,GameConnector.TryGetProcessImagePath(process.Id));
+                    }
+                }
                 catch(Exception e) when(e is InvalidOperationException or System.ComponentModel.Win32Exception) { }
             }
-            return false;
+            return (false,null);
         }
         finally { foreach(var process in processes)process.Dispose(); }
     }
 
-    private void SetGamePresence(bool running)
+    private void SetGamePresence(bool running)=>ApplyGamePresence(running,null);
+
+    private void ApplyGamePresence(bool running,string? detectedHostExePath)
     {
-        if(!GameIntegrationEnabled || _gameDetected==running)return;
+        if(!GameIntegrationEnabled)return;
+        if(running && !string.IsNullOrWhiteSpace(detectedHostExePath))
+        {
+            bool hostChanged=!string.Equals(_detectedHostExePath,detectedHostExePath,StringComparison.OrdinalIgnoreCase);
+            _detectedHostExePath=detectedHostExePath;
+            if(hostChanged && !_isolated && Store.RememberDetectedPortal(detectedHostExePath))
+            {
+                SaveSoon();
+                RefreshGameSettingsIfOpen();
+            }
+        }
+        else if(!running)
+        {
+            _detectedHostExePath=null;
+        }
+        if(_gameDetected==running)return;
         _gameDetected=running;
+        if(running && !_link.Connected)
+        {
+            PauseDesktopForGameLaunch();
+        }
         UpdateOutputPolicy();
         if(!running && _pendingGameHandoff!=null)
         {
             CompleteGameHandoff();
             RefreshGameSettingsIfOpen();
+        }
+        if(!running && !_link.Connected)
+        {
+            OnGameClosedWithoutPipe();
         }
         if(!running && !_link.Connected && _awaitingGame!=null)
         {

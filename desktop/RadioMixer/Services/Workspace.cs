@@ -9,6 +9,7 @@ namespace RadioMixer.Services;
 
 internal sealed record StationSource(string PlaylistId,string Profile,string TidalProfile,bool IsPublic,bool CustomTitle=false);
 internal sealed record SpotifyStationSource(string PlaylistId,string Profile,string SpotifyProfile,bool IsPublic,bool CustomTitle=false);
+internal sealed record DetectedPortal(string Name,string ExePath,string Folder,string ModsDir,bool LoaderInstalled,bool IsRunning);
 
 internal sealed class Preferences
 {
@@ -25,6 +26,7 @@ internal sealed class Preferences
     public Dictionary<string,int> PlaylistPins {get;set;} = [];
     public string GamePath {get;set;} = "";
     public string VodkaModsPath {get;set;} = "";
+    public string PrimaryStation {get;set;} = "";
     public string Community {get;set;} = Endpoints.Existing;
     public string CustomServerUrl {get;set;} = "";
     public bool AutoUpdate {get;set;} = true;
@@ -241,6 +243,7 @@ internal sealed class Workspace
     public List<Station> Stations {get;} = [];
     public List<Track> History {get;} = [];
     public string LastStation {get;private set;} = "DJ_MIXER";
+    private bool _lastStationExplicit;
     private readonly string? _warningKey;
     public string? Warning => _warningKey==null?null:Loc.T(_warningKey);
     public bool IsPersonal => Mode==ProfileMode.Personal;
@@ -424,9 +427,9 @@ internal sealed class Workspace
                 SaveConfig(stations: Stations.ToList(), endpoint: Origin);
                 if (File.Exists(LastFile))
                 {
-                    string lastRaw = File.ReadAllText(LastFile).Trim();
+                    string lastRaw = TryReadLastStationFile(out _) ?? "";
                     if (lastRaw != "DJ_MIXER" && !Stations.Any(s => s.Id == lastRaw))
-                        SetLastStation("DJ_MIXER");
+                        SetLastStation(ResolveFallbackStation(preferEnabledStation: true), updatePrimary: false);
                 }
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or HumanError) { }
@@ -434,19 +437,84 @@ internal sealed class Workspace
         LoadLibrary();
     }
 
-    public void RefreshLast()
+    private string? TryReadLastStationFile(out bool ioError)
     {
-        if(LibraryOnly){LastStation="DJ_MIXER";return;}
-        try
+        ioError = false;
+        for (int attempt = 0; attempt < 3; attempt++)
         {
-            if (File.Exists(LastFile) && new FileInfo(LastFile).Length<256)
+            try
             {
-                string key = File.ReadAllText(LastFile).Trim();
-                if (key == "DJ_MIXER" || Stations.Any(s=>s.Id==key)) { LastStation = key; return; }
+                if (!File.Exists(LastFile)) return null;
+                using var fs = new FileStream(LastFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                if (fs.Length <= 0 || fs.Length >= 256) return null;
+                using var reader = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+                string key = (reader.ReadLine() ?? "").Trim();
+                return key.Length > 0 ? key : null;
+            }
+            catch (FileNotFoundException) { return null; }
+            catch (DirectoryNotFoundException) { return null; }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                ioError = true;
+                if (attempt < 2) Thread.Sleep(15);
             }
         }
-        catch(Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
-        LastStation = "DJ_MIXER";
+        return null;
+    }
+
+    private string ResolveFallbackStation(bool preferEnabledStation)
+    {
+        if (LibraryOnly) return "DJ_MIXER";
+        string primary = IsPersonal ? Prefs.PersonalLast : Prefs.PrimaryStation;
+        if (!string.IsNullOrEmpty(primary))
+        {
+            if (primary == "DJ_MIXER") return "DJ_MIXER";
+            if (Stations.Any(s => s.Id == primary)) return primary;
+        }
+        if (!IsPersonal && !string.IsNullOrEmpty(Prefs.LastMode))
+        {
+            if (Prefs.LastMode == "DJ_MIXER" && !preferEnabledStation) return "DJ_MIXER";
+            if (Stations.Any(s => s.Id == Prefs.LastMode)) return Prefs.LastMode;
+        }
+        if (preferEnabledStation && Stations.Count > 0)
+            return Stations[0].Id;
+        return "DJ_MIXER";
+    }
+
+    public string PreferredGameStation()
+    {
+        if (LibraryOnly) return "DJ_MIXER";
+        if (LastStation == "DJ_MIXER")
+        {
+            if (_lastStationExplicit || Stations.Count == 0) return "DJ_MIXER";
+            return ResolveFallbackStation(preferEnabledStation: true);
+        }
+        if (!string.IsNullOrEmpty(LastStation) && Stations.Any(s => s.Id == LastStation))
+            return LastStation;
+        return ResolveFallbackStation(preferEnabledStation: true);
+    }
+
+    public void RefreshLast()
+    {
+        if (LibraryOnly) { LastStation = "DJ_MIXER"; _lastStationExplicit = false; return; }
+        string? key = TryReadLastStationFile(out bool ioError);
+        if (key != null)
+        {
+            if (key == "DJ_MIXER" || Stations.Any(s => s.Id == key))
+            {
+                LastStation = key;
+                _lastStationExplicit = true;
+                return;
+            }
+            LastStation = ResolveFallbackStation(preferEnabledStation: true);
+            _lastStationExplicit = false;
+            return;
+        }
+        if (ioError && (LastStation == "DJ_MIXER" || Stations.Any(s => s.Id == LastStation)))
+            return;
+        string primary = IsPersonal ? Prefs.PersonalLast : Prefs.PrimaryStation;
+        _lastStationExplicit = primary == "DJ_MIXER";
+        LastStation = ResolveFallbackStation(preferEnabledStation: false);
     }
 
     private void LoadLibrary()
@@ -1231,7 +1299,8 @@ internal sealed class Workspace
         if(!IsPersonal)Prefs.Community=target;
         if (stations != null && !ReferenceEquals(Stations,stations)) {Stations.Clear(); Stations.AddRange(stations);}
         ReconcileStations();
-        if (LastStation!="DJ_MIXER" && !Stations.Any(s=>s.Id==LastStation)) SetLastStation("DJ_MIXER");
+        if (LastStation!="DJ_MIXER" && !Stations.Any(s=>s.Id==LastStation))
+            SetLastStation(ResolveFallbackStation(preferEnabledStation: true), updatePrimary: false);
     }
 
     private List<Station> RestorePresets(IEnumerable<Station> presets, bool personal)
@@ -1281,12 +1350,33 @@ internal sealed class Workspace
         Prefs.DisabledStations[idx] = Prefs.DisabledStations[idx] with { Shuffle = shuffle };
         SavePreferences();
     }
-    public void SetLastStation(string id)
+    public void SetLastStation(string id) => SetLastStation(id, updatePrimary: true);
+
+    internal void SetLastStation(string id, bool updatePrimary)
     {
         if(LibraryOnly)throw new HumanError(Loc.T("AuthorizeStationEdits"));
         if(id!="DJ_MIXER" && !Stations.Any(s=>s.Id==id)) throw new HumanError(Loc.T("StationNotConfigured"));
         AtomicWrite(LastFile,Encoding.UTF8.GetBytes(id+Environment.NewLine));
         LastStation=id;
+        _lastStationExplicit=updatePrimary || id!="DJ_MIXER";
+        if(updatePrimary)
+        {
+            bool changed=false;
+            if(IsPersonal)
+            {
+                if(Prefs.PersonalLast!=id){Prefs.PersonalLast=id;changed=true;}
+            }
+            else
+            {
+                if(Prefs.PrimaryStation!=id){Prefs.PrimaryStation=id;changed=true;}
+                if(Prefs.LastMode!=id){Prefs.LastMode=id;changed=true;}
+            }
+            if(changed)
+            {
+                try{SavePreferences();}
+                catch(Exception ex) when(ex is IOException or UnauthorizedAccessException){}
+            }
+        }
     }
     public bool BindPersonalLibrary(string key,bool libraryOnly=false)
     {
@@ -1339,13 +1429,15 @@ internal sealed class Workspace
             Prefs.CommunityStations=existing; Prefs.Community=Origin; Prefs.LastMode=LastStation;
             SavePreferences();
             SaveConfig(stations:RestorePresets(Prefs.PersonalStations, personal: true),endpoint:Endpoints.Personal);
-            if(Stations.Any(s=>s.Id==Prefs.PersonalLast)) SetLastStation(Prefs.PersonalLast);
+            if(Stations.Any(s=>s.Id==Prefs.PersonalLast)) SetLastStation(Prefs.PersonalLast, updatePrimary: false);
         }
         else
         {
             Prefs.PersonalStations=existing; Prefs.PersonalLast=LastStation;
             SavePreferences(); SaveConfig(stations:RestorePresets(Prefs.CommunityStations, personal: false),endpoint:Prefs.Community);
-            if(Stations.Any(s=>s.Id==Prefs.LastMode)) SetLastStation(Prefs.LastMode);
+            string restoreCommunity = Stations.Any(s=>s.Id==Prefs.LastMode) ? Prefs.LastMode :
+                Stations.Any(s=>s.Id==Prefs.PrimaryStation) ? Prefs.PrimaryStation : "";
+            if(restoreCommunity.Length>0) SetLastStation(restoreCommunity, updatePrimary: false);
         }
         RefreshLast(); LoadLibrary();
     }
@@ -1499,8 +1591,9 @@ internal sealed class Workspace
                 Directory.Exists(Path.Combine(dir, "asi")))
                 return true;
 
-            // Vodka auto-loads mods/ even when the mods folder is created during installation.
-            if (File.Exists(Path.Combine(dir, "vodka.exe")))
+            // Tequila and Vodka auto-load mods/ even when the mods folder is created during installation.
+            if (File.Exists(Path.Combine(dir, "tequila.exe")) ||
+                File.Exists(Path.Combine(dir, "vodka.exe")))
                 return true;
 
             return false;
@@ -1618,6 +1711,250 @@ internal sealed class Workspace
         }
     }
 
+    internal static readonly string[] KnownPortalExecutables =
+    [
+        "tequila.exe", "vodka.exe", "larp.exe", "darner.exe",
+        "victory.exe", "xcl.exe", "foxhound.exe", "kelvaroq.exe",
+        "game_scarlett_master.exe"
+    ];
+
+    internal static string PortalDisplayName(string exePathOrName)
+    {
+        string stem = Path.GetFileNameWithoutExtension(exePathOrName);
+        return stem.ToLowerInvariant() switch
+        {
+            "tequila" => "Tequila",
+            "vodka" => "Vodka",
+            "larp" => "LARP",
+            "darner" => "Darner",
+            "victory" => "Victory",
+            "xcl" => "XCL",
+            "foxhound" => "Foxhound",
+            "kelvaroq" => "Kelvaroq",
+            "game_scarlett_master" => "Scarlett",
+            _ => string.IsNullOrWhiteSpace(stem) ? "Portal" : stem
+        };
+    }
+
+    internal static string? TryFindPortalExecutable(string? selectedPath)
+    {
+        if (string.IsNullOrWhiteSpace(selectedPath)) return null;
+        try
+        {
+            if (!Path.IsPathFullyQualified(selectedPath) || selectedPath.StartsWith(@"\\", StringComparison.Ordinal))
+                return null;
+            string full = Path.GetFullPath(selectedPath);
+            if (File.Exists(full) && Path.GetExtension(full).Equals(".exe", StringComparison.OrdinalIgnoreCase))
+            {
+                string stem = Path.GetFileNameWithoutExtension(full);
+                if (!RadioLink.IsNonGameLauncher(stem) && RadioLink.IsGameHost(stem) && !IsReparseFile(full))
+                    return full;
+                full = Path.GetDirectoryName(full) ?? "";
+            }
+            if (!SafeDirectoryExists(full)) return null;
+            full = Path.TrimEndingDirectorySeparator(full);
+
+            static string? FindInDir(string d)
+            {
+                if (!SafeDirectoryExists(d)) return null;
+                foreach (string exe in KnownPortalExecutables)
+                {
+                    string candidate = Path.Combine(d, exe);
+                    if (File.Exists(candidate) && !IsReparseFile(candidate))
+                        return candidate;
+                }
+                return null;
+            }
+
+            if (FindInDir(full) is { } direct) return direct;
+            string leaf = Path.GetFileName(full);
+            if (leaf.Equals("mods", StringComparison.OrdinalIgnoreCase) ||
+                leaf.Equals("plugins", StringComparison.OrdinalIgnoreCase) ||
+                leaf.Equals("asi", StringComparison.OrdinalIgnoreCase))
+            {
+                string? parent = Path.GetDirectoryName(full);
+                if (!string.IsNullOrEmpty(parent) && FindInDir(parent) is { } parentExe)
+                    return parentExe;
+            }
+            return null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return null;
+        }
+    }
+
+    public bool RememberDetectedPortal(string? exePath)
+    {
+        if (string.IsNullOrWhiteSpace(exePath)) return false;
+        try
+        {
+            if (!GameSelected(exePath) || IsReparseFile(exePath)) return false;
+            string full = Path.GetFullPath(exePath);
+            string stem = Path.GetFileNameWithoutExtension(full);
+            if (RadioLink.IsNonGameLauncher(stem)) return false;
+            if (!RadioLink.IsLocalFixedOrRemovableDrive(full) || RadioLink.HasReparsePointInPath(full) ||
+                RadioLink.IsUntrustedHostLocation(full, Folder))
+                return false;
+
+            bool changed = false;
+            if (!string.Equals(Prefs.GamePath, full, StringComparison.OrdinalIgnoreCase))
+            {
+                Prefs.GamePath = full;
+                changed = true;
+            }
+
+            string? portalDir = Path.GetDirectoryName(full);
+            if (!string.IsNullOrEmpty(portalDir) &&
+                (string.IsNullOrWhiteSpace(Prefs.VodkaModsPath) || !SafeDirectoryExists(Prefs.VodkaModsPath)))
+            {
+                foreach (string sub in new[] { "mods", "plugins", "asi" })
+                {
+                    string candidate = Path.Combine(portalDir, sub);
+                    if (SafeDirectoryExists(candidate) && IsLoaderInstalledAt(candidate))
+                    {
+                        Prefs.VodkaModsPath = candidate;
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            return changed;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return false;
+        }
+    }
+
+    private bool IsLoaderInstalledAt(string modsDir)
+    {
+        if (!SafeDirectoryExists(modsDir)) return false;
+        string loaderPath = Path.Combine(modsDir, "OndaRadioLoader.dll");
+        if (!File.Exists(loaderPath) || IsReparseFile(loaderPath)) return false;
+        string target = ReadConfiguredPluginTarget(Path.Combine(modsDir, "RadioPluginPath.txt"));
+        if (target.Length > 0 && !string.Equals(target, PluginFile, StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (target.Length == 0 && !string.Equals(ReadRegistryPluginPath(), PluginFile, StringComparison.OrdinalIgnoreCase))
+            return false;
+        return true;
+    }
+
+    public List<DetectedPortal> DiscoverPortals(string? runningHostExePath = null)
+    {
+        List<DetectedPortal> results = [];
+        HashSet<string> seenPortalDirs = new(StringComparer.OrdinalIgnoreCase);
+        string selfFolder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Folder));
+        string? normRunning = null;
+        if (!string.IsNullOrWhiteSpace(runningHostExePath) && GameSelected(runningHostExePath))
+        {
+            try { normRunning = Path.GetFullPath(runningHostExePath); }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException) { }
+        }
+
+        void TryAddFolder(string? rawDir, bool isRunningHint = false)
+        {
+            if (string.IsNullOrWhiteSpace(rawDir)) return;
+            try
+            {
+                if (!SafeDirectoryExists(rawDir)) return;
+                string dir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(rawDir));
+                if (dir.Equals(selfFolder, StringComparison.OrdinalIgnoreCase)) return;
+                string? exePath = TryFindPortalExecutable(dir);
+                if (exePath == null) return;
+                string? exeDir = Path.GetDirectoryName(exePath);
+                if (string.IsNullOrEmpty(exeDir)) return;
+                exeDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(exeDir));
+                if (exeDir.Equals(selfFolder, StringComparison.OrdinalIgnoreCase)) return;
+                if (!seenPortalDirs.Add(exeDir)) return;
+                string modsDir = ResolveVodkaModsFolder(exeDir);
+                bool installed = IsLoaderInstalledAt(modsDir);
+                bool running = isRunningHint ||
+                    (normRunning != null && string.Equals(normRunning, exePath, StringComparison.OrdinalIgnoreCase));
+                results.Add(new DetectedPortal(PortalDisplayName(exePath), exePath, exeDir, modsDir, installed, running));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or HumanError) { }
+        }
+
+        if (normRunning != null)
+            TryAddFolder(Path.GetDirectoryName(normRunning), isRunningHint: true);
+
+        if (GameSelected(Prefs.GamePath))
+            TryAddFolder(Path.GetDirectoryName(Prefs.GamePath));
+
+        if (SafeDirectoryExists(Prefs.VodkaModsPath))
+        {
+            TryAddFolder(Prefs.VodkaModsPath);
+            TryAddFolder(Path.GetDirectoryName(Prefs.VodkaModsPath));
+        }
+
+        HashSet<string> rootsToScan = new(StringComparer.OrdinalIgnoreCase);
+        void AddParentRoot(string? p)
+        {
+            if (string.IsNullOrWhiteSpace(p)) return;
+            try
+            {
+                string? parent = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(p)));
+                if (!string.IsNullOrEmpty(parent) && SafeDirectoryExists(parent))
+                    rootsToScan.Add(parent);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { }
+        }
+        if (normRunning != null) AddParentRoot(Path.GetDirectoryName(normRunning));
+        if (GameSelected(Prefs.GamePath)) AddParentRoot(Path.GetDirectoryName(Prefs.GamePath));
+        if (SafeDirectoryExists(Prefs.VodkaModsPath)) AddParentRoot(Path.GetDirectoryName(Prefs.VodkaModsPath));
+
+        string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (!string.IsNullOrEmpty(userProfile))
+        {
+            string downloads = Path.Combine(userProfile, "Downloads");
+            if (SafeDirectoryExists(downloads)) rootsToScan.Add(downloads);
+            string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+            if (SafeDirectoryExists(desktop)) rootsToScan.Add(desktop);
+        }
+
+        int dirsVisited = 0;
+        const int maxDirsVisited = 180;
+        foreach (string root in rootsToScan)
+        {
+            if (dirsVisited >= maxDirsVisited) break;
+            try
+            {
+                foreach (string child in Directory.EnumerateDirectories(root))
+                {
+                    if (++dirsVisited > maxDirsVisited) break;
+                    if (!SafeDirectoryExists(child)) continue;
+                    TryAddFolder(child);
+                    try
+                    {
+                        foreach (string grand in Directory.EnumerateDirectories(child))
+                        {
+                            if (++dirsVisited > maxDirsVisited) break;
+                            string leaf = Path.GetFileName(grand);
+                            if (leaf.Contains("tequila", StringComparison.OrdinalIgnoreCase) ||
+                                leaf.Contains("vodka", StringComparison.OrdinalIgnoreCase) ||
+                                leaf.Contains("larp", StringComparison.OrdinalIgnoreCase) ||
+                                leaf.Contains("darner", StringComparison.OrdinalIgnoreCase) ||
+                                leaf.Contains("scarlett", StringComparison.OrdinalIgnoreCase))
+                            {
+                                TryAddFolder(grand);
+                            }
+                        }
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { }
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { }
+        }
+
+        return results
+            .OrderByDescending(p => p.IsRunning)
+            .ThenByDescending(p => p.Name.Equals("Tequila", StringComparison.OrdinalIgnoreCase))
+            .ThenByDescending(p => p.LoaderInstalled)
+            .ThenBy(p => p.Name, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
     public bool IsVodkaInstalled(out string modsDir)
     {
         modsDir = "";
@@ -1628,20 +1965,18 @@ internal sealed class Workspace
             string? gameDir = Path.GetDirectoryName(Prefs.GamePath);
             if (!string.IsNullOrEmpty(gameDir))
             {
-                string autoMods = Path.Combine(gameDir, "mods");
-                if (SafeDirectoryExists(autoMods) && File.Exists(Path.Combine(autoMods, "OndaRadioLoader.dll")))
-                    candidate = autoMods;
+                foreach (string sub in new[] { "mods", "plugins", "asi" })
+                {
+                    string autoMods = Path.Combine(gameDir, sub);
+                    if (SafeDirectoryExists(autoMods) && File.Exists(Path.Combine(autoMods, "OndaRadioLoader.dll")))
+                    {
+                        candidate = autoMods;
+                        break;
+                    }
+                }
             }
         }
-        if (!SafeDirectoryExists(candidate)) return false;
-        string loaderPath = Path.Combine(candidate, "OndaRadioLoader.dll");
-        if (!File.Exists(loaderPath)) return false;
-
-        string target = ReadConfiguredPluginTarget(Path.Combine(candidate, "RadioPluginPath.txt"));
-        if (target.Length > 0 && !string.Equals(target, PluginFile, StringComparison.OrdinalIgnoreCase))
-            return false;
-        if (target.Length == 0 && !string.Equals(ReadRegistryPluginPath(), PluginFile, StringComparison.OrdinalIgnoreCase))
-            return false;
+        if (!IsLoaderInstalledAt(candidate)) return false;
 
         modsDir = candidate;
         return true;
@@ -1688,6 +2023,9 @@ internal sealed class Workspace
             throw new HumanError(Loc.T("ModsFolderWriteDenied"));
         }
         Prefs.VodkaModsPath = modsDir;
+        string? detectedExe = TryFindPortalExecutable(selectedPath) ?? TryFindPortalExecutable(modsDir);
+        if (!string.IsNullOrEmpty(detectedExe) && GameSelected(detectedExe))
+            Prefs.GamePath = detectedExe;
         SavePreferences();
         RegisterPluginPath();
         return modsDir;

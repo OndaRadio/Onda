@@ -408,7 +408,8 @@ public partial class MainWindow
                     prefsChanged=true;
                 }
                 if(prefsChanged)Store.SavePreferences();
-                CacheMix(saved);ShowStations();
+                if(GameIntegrationEnabled && OnWheel(saved.Id))PresentStation(saved);
+                else{CacheMix(saved);ShowStations();}
                 if(_page==Page.Library)LibraryPage();
                 if(_page==Page.Playlist && _activeList?.Id==m.Id){CancelView();_activeList=saved;DrawList(saved);}Notify(Loc.T("NameUpdated"));
             }))));

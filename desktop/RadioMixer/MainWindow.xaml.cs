@@ -343,6 +343,7 @@ public partial class MainWindow : Window
         ShowStations();
         if(_page==Page.Library)LibraryPage();
         if(_page==Page.Stations)StationsPage();
+        OnLibraryLoaded();
     }
     private void CacheMix(Mix m)
     {

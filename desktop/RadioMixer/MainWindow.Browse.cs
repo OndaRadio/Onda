@@ -562,6 +562,7 @@ public partial class MainWindow
                 !_dateReads.Contains((list.Kind,list.Id)) && (!list.Tracks.Any(t=>t.AddedAt.HasValue) ||
                     !provider.UsesV2 && !list.Tracks.Any(t=>t.HasAudioModes)))
                 Run(()=>ReadMissingPlaylistDates(list,provider,request,token),true);
+            if(list.Kind==ListKind.Personal)OnTidalPlaylistOpened(list);
             if(autoPlay && initialRequest==_playRevision)
             {
                 if(list.Tracks.Count==0)Notify(Loc.T("EmptyPlaylistNotice"));
@@ -676,6 +677,7 @@ public partial class MainWindow
                         foreach(var t in full.Tracks)Store.Tracks[t.Id]=t;
                         UpdateFavoriteIcon();
                         SaveTidalCacheSoon();
+                        OnTidalFavoritesRefreshed();
                     }
                 }
                 else CacheMix(full);
@@ -897,7 +899,7 @@ public partial class MainWindow
                 if(_page!=Page.Playlist || !ReferenceEquals(OtherView.Content,page) || !SamePlaylist(_activeList,m))return;
                 flushFilter?.Invoke();
                 if(_visibleTracks.Count==0){Notify(Loc.T("NoTracksMatchThisFilter"));return;}
-                var first=shuffle?_visibleTracks[Random.Shared.Next(_visibleTracks.Count)]:_visibleTracks[0];
+                var first=shuffle?PickShuffleStart(_visibleTracks,m):_visibleTracks[0];
                 if(!dj && (!GameIntegrationEnabled || !_link.Connected) && Store.Prefs.Shuffle!=shuffle){Store.Prefs.Shuffle=shuffle;SaveSoon();UpdateOrder();}
                 StartFrom(first,_visibleTracks,shuffle);
             }

@@ -42,6 +42,9 @@ public partial class MainWindow
     private bool _tidalCacheDirty;
     private Action? _pendingTidalWriteAction;
     private readonly Dictionary<string,string> _lastMirroredHash=new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string,(string OldTitle,string NewTitle)> _tidalPendingMirrorRenames=new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string,DateTimeOffset> _lastTidalOpenCheckUtc=new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _tidalOpenCheckInFlight=new(StringComparer.OrdinalIgnoreCase);
 
     private string TidalSyncStatusLabel =>
         _tidalLoading || _tidalHydrating ? Loc.T("Syncing") :
@@ -61,6 +64,8 @@ public partial class MainWindow
         _tidalLatestRevisions.Clear();
         _tidalFavoritesReportedTotal=0;
         _lastMirroredHash.Clear();
+        _lastMirroredStationHash.Clear();
+        _startupReconciledTidalStations.Clear();
         Notify(Loc.T("RebuildingTidalCache"));
         Run(()=>RefreshTidalCompanion(forceRefresh:true,userTriggered:true));
     }
@@ -142,6 +147,12 @@ public partial class MainWindow
         _stationChecks.Clear();
         _stationRepairs.Clear();
         _lastMirroredHash.Clear();
+        _lastMirroredStationHash.Clear();
+        _pendingTidalMirrorAfterLibrary.Clear();
+        _startupReconciledTidalStations.Clear();
+        _tidalPendingMirrorRenames.Clear();
+        _lastTidalOpenCheckUtc.Clear();
+        _tidalOpenCheckInFlight.Clear();
         _tidalMirrorSyncSeq.Clear();
         _pendingTidalWriteAction=null;
         _tidalLoading=false;
@@ -296,6 +307,7 @@ public partial class MainWindow
         if(historyChanged && _page==Page.History)HistoryPage();
         if(_page==Page.Library && !SearchBox.IsKeyboardFocused)LibraryPage();
         else if(GameIntegrationEnabled && _page==Page.Stations)StationsPage();
+        ReconcileLinkedStationsIfReady();
     }
 
     private bool ApplyCachedHistory()
@@ -364,6 +376,10 @@ public partial class MainWindow
             var ct=bg.Token;
             _tidalBgTask=bg;
             Run(()=>HydrateTidalLibraryBackgroundAsync(tidal,rev,forceRefresh:false,userTriggered:false,initialErrors:false,favCompleteFromPreview:false,bg,ct),true);
+        }
+        else
+        {
+            ReconcileLinkedStationsIfReady();
         }
     }
 
@@ -625,6 +641,8 @@ public partial class MainWindow
                 else if(fresh.Title!=existing.Title || fresh.Owned!=existing.Owned)
                 {
                     structuralChanged=true;
+                    if(fresh.Title!=existing.Title && hydrated)
+                        _tidalPendingMirrorRenames[fresh.Id]=(existing.Title,fresh.Title);
                 }
 
                 bool hasCustom=_tidalCustomCoverIds.Contains(fresh.Id);
@@ -657,8 +675,83 @@ public partial class MainWindow
             _tidalLatestProviderTotals.Remove(stale);
         foreach(var stale in _tidalLatestRevisions.Keys.Where(id=>!alive.Contains(id)).ToList())
             _tidalLatestRevisions.Remove(stale);
+        foreach(var stale in _tidalPendingMirrorRenames.Keys.Where(id=>!alive.Contains(id)).ToList())
+            _tidalPendingMirrorRenames.Remove(stale);
 
         return (merged, priorityIds, structuralChanged);
+    }
+
+    private void FlushTidalPendingMirrorRenames()
+    {
+        if(_tidalPendingMirrorRenames.Count==0)return;
+        var pending=_tidalPendingMirrorRenames.ToList();
+        _tidalPendingMirrorRenames.Clear();
+        if(!GameIntegrationEnabled || _tidal is not {SignedIn:true,UsesV2:false})return;
+        foreach(var (pid,(oldTitle,newTitle)) in pending)
+        {
+            if(FindAllMirroredMixerPlaylistIds(pid).Any(OnWheel) || (_library.Count==0 && HasStoredTidalBinding(pid)))
+                Run(()=>SyncTidalRenameToMirrorAsync(pid,oldTitle,newTitle),true);
+        }
+    }
+
+    private void OnTidalFavoritesRefreshed()
+    {
+        if(!GameIntegrationEnabled || _shutting || !_tidalFavoritesHydrated ||
+           _tidalFavoriteWriteCount>0 || _tidal is not {SignedIn:true,UsesV2:false})return;
+        if(FindAllMirroredMixerPlaylistIds("favorites").Any(OnWheel) || (_library.Count==0 && HasStoredTidalBinding("favorites")))
+            Run(()=>AutoSyncMirroredStationAsync("favorites",Mix.FavoritesMirrorTitle,[.._tidalFavoriteTracks]),true);
+    }
+
+    private void OnTidalPlaylistOpened(Mix list)
+    {
+        if(!TidalLinked || _shutting || list.Kind!=ListKind.Personal || _tidal is not {SignedIn:true} tidal)return;
+        var current=_tidalLibrary.FirstOrDefault(m=>string.Equals(m.Id,list.Id,StringComparison.OrdinalIgnoreCase)) ?? list;
+        bool linkedToRadio=GameIntegrationEnabled && !tidal.UsesV2 &&
+            (FindAllMirroredMixerPlaylistIds(current.Id).Any(OnWheel) || (_library.Count==0 && HasStoredTidalBinding(current.Id)));
+        if(_isolated && !linkedToRadio)return;
+        if(linkedToRadio && _tidalHydratedIds.Contains(current.Id))
+        {
+            var songs=RadioSongs(current.Tracks);
+            bool drifted=FindAllMirroredMixerPlaylistIds(current.Id).Any(sid=>OnWheel(sid) && !IsStationDataAligned(sid,songs));
+            if(drifted || (_library.Count==0 && HasStoredTidalBinding(current.Id)))
+                Run(()=>AutoSyncMirroredStationAsync(current.Id,current.Title,[..current.Tracks]),true);
+        }
+        if(_tidalSyncBusy || _tidalLoading || _playlistWrites.Contains((tidal,current.Id)))return;
+        var now=DateTimeOffset.UtcNow;
+        if(_lastTidalOpenCheckUtc.TryGetValue(current.Id,out var lastCheck) && (now-lastCheck).TotalSeconds<10.0)return;
+        if(!_tidalOpenCheckInFlight.Add(current.Id))return;
+        _lastTidalOpenCheckUtc[current.Id]=now;
+        int rev=_tidalRevision;
+        Run(async()=>
+        {
+            try
+            {
+                int probeBudget=current.Tracks.Count>20 && _tidalHydratedIds.Contains(current.Id) ? 20 : 100;
+                var (freshMix,complete)=await tidal.ReadListWindow(current,probeBudget,Life,forceRefresh:true);
+                if(_shutting || rev!=_tidalRevision || !ReferenceEquals(tidal,_tidal))return;
+                if(PlaylistChangedDuringRead(tidal,current))return;
+                bool tracksChanged=complete
+                    ? freshMix.Tracks.Count!=current.Tracks.Count || !freshMix.Tracks.Select(t=>t.Edition).SequenceEqual(current.Tracks.Select(t=>t.Edition))
+                    : !freshMix.Tracks.Select(t=>t.Edition).SequenceEqual(current.Tracks.Take(freshMix.Tracks.Count).Select(t=>t.Edition));
+                int freshReported=freshMix.ProviderTotal;
+                bool totalChanged=!complete && !tidal.UsesV2 && freshReported>0 &&
+                    (_tidalReportedTotals.TryGetValue(current.Id,out int knownReported) && knownReported>0
+                        ? freshReported!=knownReported
+                        : (_tidalHydratedIds.Contains(current.Id) && freshReported!=current.Tracks.Count));
+                if(tracksChanged || totalChanged)
+                {
+                    if(complete)ApplyHydratedTidalPlaylist(freshMix,true);
+                    else Run(()=>HydrateSinglePlaylistFullAsync(tidal,rev,current,true,Life),true);
+                }
+            }
+            catch(OperationCanceledException){}
+            catch(Exception ex){System.Diagnostics.Debug.WriteLine("ONDA TIDAL open probe: "+ex.GetType().Name);}
+            finally
+            {
+                if(rev==_tidalRevision && ReferenceEquals(tidal,_tidal))
+                    _tidalOpenCheckInFlight.Remove(current.Id);
+            }
+        },true);
     }
 
     private void ApplyHydratedTidalPlaylist(Mix hydrated,bool complete,bool updateOpenView=true,bool syncRadio=true)
@@ -763,6 +856,7 @@ public partial class MainWindow
                 if(_shutting || rev!=_tidalRevision || refreshSeq!=_tidalRefreshSeq || !ReferenceEquals(tidal,_tidal))return;
                 var (merged,_,_)=MergeTidalMixList(lists);
                 _tidalLibrary=merged;
+                FlushTidalPendingMirrorRenames();
                 _lastTidalSyncUtc=DateTimeOffset.UtcNow;
                 SaveTidalCacheSoon();
                 if(_page==Page.Library && !SearchBox.IsKeyboardFocused)LibraryPage();
@@ -916,6 +1010,7 @@ public partial class MainWindow
             // Pass 3: Automatically finish loading remaining large playlists (>100 tracks) in background.
             var remaining=_tidalLibrary
                 .Where(m=>!pass1Completed.Contains(m.Id) && (forceRefresh || !_tidalHydratedIds.Contains(m.Id)))
+                .OrderBy(m=>GameIntegrationEnabled && FindAllMirroredMixerPlaylistIds(m.Id).Any(OnWheel) ? 0 : 1)
                 .ToList();
             foreach(var mix in remaining)
             {
@@ -927,6 +1022,7 @@ public partial class MainWindow
 
             if(!ct.IsCancellationRequested && !_shutting && rev==_tidalRevision && ReferenceEquals(tidal,_tidal))
             {
+                ReconcileLinkedStationsIfReady();
                 if(!hadErrors)_lastTidalSyncUtc=DateTimeOffset.UtcNow;
                 if(userTriggered)
                     Notify(Loc.T(hadErrors ? "CheckYourConnectionOrTryAgain" : "TidalLibraryUpdated"));
@@ -1105,14 +1201,18 @@ public partial class MainWindow
             if(_shutting || rev!=_tidalRevision || !ReferenceEquals(tidal,_tidal))return;
             var (merged,priorityIds,structuralChanged)=MergeTidalMixList(freshLists);
             _tidalLibrary=merged;
+            FlushTidalPendingMirrorRenames();
             if(structuralChanged)
             {
                 SaveTidalCacheSoon();
                 if(_page==Page.Library && !SearchBox.IsKeyboardFocused)LibraryPage();
             }
 
-            // Immediately hydrate any brand-new or count-changed playlist so covers & real counts appear right away.
-            foreach(var pid in priorityIds)
+            // Immediately hydrate any brand-new or count-changed playlist (linked Radio stations first).
+            var orderedPriorityIds=priorityIds
+                .OrderBy(pid=>GameIntegrationEnabled && FindAllMirroredMixerPlaylistIds(pid).Any(OnWheel) ? 0 : 1)
+                .ToList();
+            foreach(var pid in orderedPriorityIds)
             {
                 if(_shutting || rev!=_tidalRevision || !ReferenceEquals(tidal,_tidal))return;
                 var target=_tidalLibrary.FirstOrDefault(m=>string.Equals(m.Id,pid,StringComparison.OrdinalIgnoreCase));
@@ -1201,7 +1301,10 @@ public partial class MainWindow
                 probeTarget=_tidalLibrary.FirstOrDefault(m=>string.Equals(m.Id,openMix.Id,StringComparison.OrdinalIgnoreCase));
             else if(!_tidalHydrating && _tidalLibrary.Count>0 && priorityIds.Count==0)
             {
-                var candidates=_tidalLibrary.Where(m=>_tidalZeroReportedIds.Contains(m.Id) || m.Total<=200).ToList();
+                var candidates=_tidalLibrary.Where(m=>
+                    _tidalZeroReportedIds.Contains(m.Id) ||
+                    m.Total<=200 ||
+                    (GameIntegrationEnabled && FindAllMirroredMixerPlaylistIds(m.Id).Any(OnWheel))).ToList();
                 if(candidates.Count>0)
                 {
                     probeTarget=candidates[_tidalRoundRobinIndex % candidates.Count];
@@ -1217,12 +1320,23 @@ public partial class MainWindow
                 bool tracksChanged=complete
                     ? freshMix.Tracks.Count!=probeTarget.Tracks.Count || !freshMix.Tracks.Select(t=>t.Edition).SequenceEqual(probeTarget.Tracks.Select(t=>t.Edition))
                     : !freshMix.Tracks.Select(t=>t.Edition).SequenceEqual(probeTarget.Tracks.Take(freshMix.Tracks.Count).Select(t=>t.Edition));
-                if(tracksChanged)
+                int freshReported=freshMix.ProviderTotal;
+                bool totalChanged=!complete && !tidal.UsesV2 && freshReported>0 &&
+                    (_tidalReportedTotals.TryGetValue(probeTarget.Id,out int knownReported) && knownReported>0
+                        ? freshReported!=knownReported
+                        : (_tidalHydratedIds.Contains(probeTarget.Id) && freshReported!=probeTarget.Tracks.Count));
+                if(tracksChanged || totalChanged)
                 {
                     if(complete)ApplyHydratedTidalPlaylist(freshMix,true);
                     else Run(()=>HydrateSinglePlaylistFullAsync(tidal,rev,probeTarget,true,Life),true);
                 }
+                else if(GameIntegrationEnabled && !tidal.UsesV2 && _tidalHydratedIds.Contains(probeTarget.Id) &&
+                    FindAllMirroredMixerPlaylistIds(probeTarget.Id).Any(sid=>OnWheel(sid) && !IsStationDataAligned(sid,RadioSongs(probeTarget.Tracks))))
+                {
+                    Run(()=>AutoSyncMirroredStationAsync(probeTarget.Id,probeTarget.Title,[..probeTarget.Tracks]),true);
+                }
             }
+            ReconcileLinkedStationsIfReady();
         }
         catch(HttpRequestException ex) when(ex.StatusCode==System.Net.HttpStatusCode.Unauthorized)
         {

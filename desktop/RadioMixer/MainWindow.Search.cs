@@ -103,6 +103,9 @@ public partial class MainWindow
         return true;
     }
 
+    private const double SearchScrollThreshold=300;
+    private const int MaxUnscrolledAutoFills=2;
+
     private void DrawSearch(SearchSession session,bool reset=false)
     {
         if(!session.Current(this) || _searchBody is not {} host)return;
@@ -111,23 +114,32 @@ public partial class MainWindow
         var selected=reset?null:old?.SelectedItem;
         double offset=reset?0:FindScroll(host)?.VerticalOffset??0;
         host.Children.Clear();_trackList=null;_visibleTracks=[];
+        session.RenderedType=null;
+        session.RenderedList=null;
+        session.FooterHost=null;
+        session.RenderedRowIds.Clear();
+        session.RenderedTrackIds.Clear();
+        int generation=++session.RenderGeneration;
         var data=session.Data;
         bool blank=data.Term.Length==0;
         bool tracks=_searchType=="Brani";
+        string primary=PrimaryGroup();
         var parts=SearchGroups();
-        bool busy=session.Preparing || parts.Any(session.Busy.Contains);
-        bool failed=parts.Any(session.Failed.Contains);
         var songs=tracks || _searchType is "Top" or "Artisti"?SearchSongs(session):[];
         var rows=tracks?[]:SearchRows(session,songs);
         bool empty=tracks?songs.Count==0:rows.Count==0;
+        bool primaryLoaded=data.Loaded(primary);
+        bool busy=session.Preparing || parts.Any(session.Busy.Contains);
+        bool initialBusy=session.Preparing || parts.Any(g=>session.Busy.Contains(g) && !(g==primary && primaryLoaded && !empty));
+        bool topFailed=parts.Any(g=>session.Failed.Contains(g) && !(g==primary && primaryLoaded && !empty));
         _searchTracks=tracks?data.Tracks?.Items??[]:[];
-        _searchPage=tracks?Math.Max(0,((data.Tracks?.NextOffset??0)-1)/25):0;
+        _searchPage=tracks?Math.Max(0,((data.Tracks?.NextOffset??0)-1)/MixerApi.SearchPageSize):0;
 
-        string status=failed?Loc.T(empty?"CheckYourConnectionOrTryAgain":"SearchPartial"):
+        string status=topFailed?Loc.T(empty?"CheckYourConnectionOrTryAgain":"SearchPartial"):
             blank?Loc.T("SearchTheCatalogOrYourOwnTracks"):
             data.Term.Length<2?Loc.T("EnterAtLeastTwoCharactersToSearch"):
             !CanSearchOnline?Loc.T(_api.CanSearchCatalog?"SignInForMoreResults":"LocalResults"):
-            busy?Loc.T("SearchingTheCatalog"):"";
+            initialBusy?Loc.T("SearchingTheCatalog"):"";
         _searchHeading=Text(status,13,"Muted",500);
         AutomationProperties.SetLiveSetting(_searchHeading,AutomationLiveSetting.Polite);
         if(status.Length>0)
@@ -135,7 +147,7 @@ public partial class MainWindow
             var message=GridOf("* auto").Spaced(8,4,8,4).Put(host);
             _searchHeading.MinHeight=25;
             _searchHeading.Put(message);
-            if(failed)
+            if(topFailed)
             {
                 var retry=ActionButton(Loc.T("Retry"),()=>
                 {
@@ -155,12 +167,19 @@ public partial class MainWindow
                 Empty(Loc.T(heading),Loc.T(blank?"SearchBarHint":"TryTheArtistsNameOrADifferent"),"search",signIn).Put(host,0,1);
             }
         }
-        else if(tracks)TrackTable(host,songs,Loc.T("NoResults"),1);
+        else if(tracks)
+        {
+            TrackTable(host,songs,Loc.T("NoResults"),1);
+            foreach(var song in _visibleTracks)session.RenderedTrackIds.Add(song.Id);
+        }
         else
         {
             _visibleTracks=rows.Select(r=>r.Track).OfType<Track>().ToList();
+            foreach(var row in rows)session.RenderedRowIds.Add(row.Id);
             var list=new ListBox {BorderThickness=new Thickness(0),Padding=new Thickness(0),
-                HorizontalContentAlignment=HorizontalAlignment.Stretch,ItemsSource=rows,SelectionMode=SelectionMode.Single,
+                HorizontalContentAlignment=HorizontalAlignment.Stretch,
+                ItemsSource=new ObservableCollection<SearchResult>(rows),
+                SelectionMode=SelectionMode.Single,
                 ItemTemplate=(DataTemplate)FindResource("SearchResultTemplate")};
             VirtualizingPanel.SetIsVirtualizing(list,true);
             VirtualizingPanel.SetVirtualizationMode(list,VirtualizationMode.Recycling);
@@ -183,30 +202,185 @@ public partial class MainWindow
             AutomationProperties.SetName(list,Loc.T("Search"));
             list.Put(host,0,1);
         }
-        if(!busy && !failed && _searchType!="Top" && data.More(PrimaryGroup()))
+        session.FooterHost=GridOf().Put(host,0,2);
+        if(SearchList() is not {} current)
         {
-            var more=ActionButton(Loc.T("MoreResults"),()=>
-            {
-                if(!session.Current(this))return;
-                RequestSearch(session,more:true);
-                DrawSearch(session);
-            },"chevron-down","Input",34).Spaced(0,8).Put(host,0,2);
-            more.HorizontalAlignment=HorizontalAlignment.Center;
-            AutomationProperties.SetAutomationId(more,"SearchMore");
+            UpdateSearchFooter(session);
+            return;
         }
-        if(SearchList() is not {} current)return;
+        session.RenderedType=_searchType;
+        session.RenderedList=current;
+        UpdateSearchFooter(session);
+        AttachSearchInfiniteScroll(current,session,generation);
         if(selected is SearchResult result)
             current.SelectedItem=rows.FirstOrDefault(r=>r.Id==result.Id);
         if(selected is TrackItem track)
             current.SelectedItem=current.Items.OfType<TrackItem>().FirstOrDefault(t=>t.Item.Id==track.Item.Id);
-        if(offset>0 || hadFocus)
+        _=Dispatcher.InvokeAsync(()=>
+        {
+            if(!session.Current(this) || generation!=session.RenderGeneration || !ReferenceEquals(current,SearchList()))return;
+            var scroll=FindScroll(current);
+            if(offset>0)scroll?.ScrollToVerticalOffset(offset);
+            if(hadFocus && Keyboard.FocusedElement==null && current.SelectedIndex>=0)
+                (current.ItemContainerGenerator.ContainerFromIndex(current.SelectedIndex) as ListBoxItem)?.Focus();
+            CheckSearchViewport(session,scroll,generation,userScrolled:false);
+        },System.Windows.Threading.DispatcherPriority.Loaded);
+    }
+
+    private void UpdateSearchFooter(SearchSession session)
+    {
+        if(!session.Current(this) || session.FooterHost is not {} footer)return;
+        footer.Children.Clear();
+        bool hasContent=session.RenderedList is { Items.Count: >0 };
+        if(!hasContent)
+        {
+            footer.Visibility=Visibility.Collapsed;
+            return;
+        }
+        string primary=PrimaryGroup();
+        if(session.Busy.Contains(primary))
+        {
+            var loading=H(Icon("loader",13,"Muted"),Text(Loc.T("Loading"),12,"Muted",500).Spaced(6));
+            loading.HorizontalAlignment=HorizontalAlignment.Center;
+            loading.Spaced(0,6,0,2).Put(footer);
+            AutomationProperties.SetAutomationId(loading,"SearchLoadingMore");
+            footer.Visibility=Visibility.Visible;
+            return;
+        }
+        if(session.Failed.Contains(primary))
+        {
+            var retry=ActionButton(Loc.T("Retry"),()=>
+            {
+                if(!session.Current(this))return;
+                RequestSearch(session,retry:true);
+                UpdateSearchFooter(session);
+            },"refresh-cw","Input",28);
+            AutomationProperties.SetAutomationId(retry,"SearchRetry");
+            var bar=H(Icon("cloud-off",13,"Muted"),
+                Text(Loc.T("CheckYourConnectionOrTryAgain"),12,"Muted",500).Spaced(6,0,10,0),retry);
+            bar.HorizontalAlignment=HorizontalAlignment.Center;
+            bar.Spaced(0,6,0,2).Put(footer);
+            footer.Visibility=Visibility.Visible;
+            return;
+        }
+        footer.Visibility=Visibility.Collapsed;
+    }
+
+    private void AttachSearchInfiniteScroll(ListBox list,SearchSession session,int generation)
+    {
+        ScrollViewer? viewer=null;
+        list.AddHandler(ScrollViewer.ScrollChangedEvent,new ScrollChangedEventHandler((_,e)=>
+        {
+            if(e.OriginalSource is not ScrollViewer sv)return;
+            viewer=sv;
+            if(e.VerticalChange<0)return;
+            CheckSearchViewport(session,sv,generation,userScrolled:e.VerticalChange>0);
+        }));
+        list.SizeChanged+=(_,_)=>
+        {
+            viewer??=FindScroll(list);
+            if(viewer!=null)CheckSearchViewport(session,viewer,generation,userScrolled:false);
+        };
+        list.Loaded+=(_,_)=>
+        {
+            viewer??=FindScroll(list);
+            if(viewer!=null)CheckSearchViewport(session,viewer,generation,userScrolled:false);
+        };
+    }
+
+    private void CheckSearchViewport(SearchSession session,ScrollViewer? viewer,int generation,bool userScrolled)
+    {
+        if(viewer==null || !session.Current(this) || generation!=session.RenderGeneration)return;
+        if(session.Preparing || session.Data.Term.Length<2 || !CanSearchOnline)return;
+        string group=PrimaryGroup();
+        if(!session.Data.Loaded(group) || !session.Data.More(group))return;
+        if(session.Busy.Contains(group) || session.Failed.Contains(group))return;
+        if(viewer.ViewportHeight<=0 || viewer.ExtentHeight<=0)return;
+
+        if(userScrolled)
+        {
+            session.AutoFillCount[group]=0;
+            session.EmptyBatches[group]=0;
+        }
+        else if(session.EmptyBatches.GetValueOrDefault(group)>=2)
+        {
+            return;
+        }
+
+        bool shortViewport=viewer.ScrollableHeight<=0 ||
+            viewer.VerticalOffset<=0 && viewer.ExtentHeight<=viewer.ViewportHeight+SearchScrollThreshold;
+        if(shortViewport && !userScrolled)
+        {
+            int fills=session.AutoFillCount.GetValueOrDefault(group);
+            if(fills>=MaxUnscrolledAutoFills)return;
+            session.AutoFillCount[group]=fills+1;
+        }
+        else if(viewer.VerticalOffset+viewer.ViewportHeight<viewer.ExtentHeight-SearchScrollThreshold)
+        {
+            return;
+        }
+
+        RequestSearch(session,more:true);
+    }
+
+    private void AppendSearchResults(SearchSession session,string group)
+    {
+        if(!session.Current(this))return;
+        if(session.RenderedType!=_searchType || session.RenderedList is not {} list || !ReferenceEquals(list,SearchList()))
+        {
+            DrawSearch(session);
+            return;
+        }
+        var data=session.Data;
+        bool tracks=_searchType=="Brani";
+        int added=0;
+        if(tracks)
+        {
+            if(list.ItemsSource is not ObservableCollection<TrackItem> rows)
+            {
+                DrawSearch(session);
+                return;
+            }
+            foreach(var song in SearchSongs(session))
+            {
+                if(!session.RenderedTrackIds.Add(song.Id))continue;
+                _visibleTracks.Add(song);
+                rows.Add(new TrackItem(song,rows.Count+1,song.Id==_current?.Id,IsSaved(song),CanFavorite));
+                added++;
+            }
+            _searchTracks=data.Tracks?.Items??[];
+            _searchPage=Math.Max(0,((data.Tracks?.NextOffset??0)-1)/MixerApi.SearchPageSize);
+            if(added>0 && SelectionBar.IsVisible)UpdateSelectionBar();
+        }
+        else
+        {
+            if(list.ItemsSource is not ObservableCollection<SearchResult> rows)
+            {
+                DrawSearch(session);
+                return;
+            }
+            var songs=_searchType is "Top" or "Artisti"?SearchSongs(session):[];
+            foreach(var row in SearchRows(session,songs))
+            {
+                if(!session.RenderedRowIds.Add(row.Id))continue;
+                rows.Add(row);
+                if(row.Track is {} song)_visibleTracks.Add(song);
+                added++;
+            }
+        }
+        if(added>0)session.EmptyBatches[group]=0;
+        else if(!session.Failed.Contains(group))
+            session.EmptyBatches[group]=session.EmptyBatches.GetValueOrDefault(group)+1;
+        UpdateSearchFooter(session);
+        int generation=session.RenderGeneration;
+        if(!session.Failed.Contains(group) && data.More(group))
+        {
             _=Dispatcher.InvokeAsync(()=>
             {
-                if(!session.Current(this) || !ReferenceEquals(current,SearchList()))return;
-                if(offset>0)FindScroll(current)?.ScrollToVerticalOffset(offset);
-                if(hadFocus && Keyboard.FocusedElement==null && current.SelectedIndex>=0)
-                    (current.ItemContainerGenerator.ContainerFromIndex(current.SelectedIndex) as ListBoxItem)?.Focus();
+                if(session.Current(this) && generation==session.RenderGeneration && ReferenceEquals(list,SearchList()))
+                    CheckSearchViewport(session,FindScroll(list),generation,userScrolled:false);
             },System.Windows.Threading.DispatcherPriority.Loaded);
+        }
     }
 
     internal static FrameworkElement SearchCollectionArt(Mix mix,double size)=>CollectionArt(mix,size);

@@ -791,8 +791,88 @@ internal sealed partial class MixerApi : IDisposable
         },ct,offset);
     }
 
-    private const int SearchPageSize=25;
+    internal const int SearchPageSize=25;
+    internal const int SearchBatchTarget=48;
+    private const int SearchMaxPagesPerBatch=4;
     private int MaxSearchOffset=>Personal ? 50000 : Protected ? 10000 : int.MaxValue-SearchPageSize;
+
+    public Task<SearchPage<Track>> SearchTracksBatch(string term,CancellationToken ct,int offset=0,
+        int targetCount=SearchBatchTarget,Func<Track,bool>? accept=null,
+        IReadOnlySet<long>? alreadySeen=null,CancellationToken hardCancel=default,int maxPages=SearchMaxPagesPerBatch) =>
+        ReadSearchBatchAsync(offset,targetCount,maxPages,static t=>t.Id,accept,alreadySeen,null,
+            (off,token)=>SearchTracksPage(term,token,off),ct,hardCancel);
+
+    public Task<SearchPage<Mix>> SearchListsBatch(string term,bool albums,CancellationToken ct,int offset=0,
+        int targetCount=SearchBatchTarget,Func<Mix,bool>? accept=null,
+        IReadOnlySet<string>? alreadySeen=null,CancellationToken hardCancel=default,int maxPages=SearchMaxPagesPerBatch) =>
+        ReadSearchBatchAsync(offset,targetCount,maxPages,static m=>m.Id,accept,alreadySeen,StringComparer.OrdinalIgnoreCase,
+            (off,token)=>SearchListsPage(term,albums,token,off),ct,hardCancel);
+
+    public Task<SearchPage<SearchArtist>> SearchArtistsBatch(string term,CancellationToken ct,int offset=0,
+        int targetCount=SearchBatchTarget,Func<SearchArtist,bool>? accept=null,
+        IReadOnlySet<long>? alreadySeen=null,CancellationToken hardCancel=default,int maxPages=SearchMaxPagesPerBatch) =>
+        ReadSearchBatchAsync(offset,targetCount,maxPages,static a=>a.Credit.Id,accept,alreadySeen,null,
+            (off,token)=>SearchArtistsPage(term,token,off),ct,hardCancel);
+
+    private async Task<SearchPage<T>> ReadSearchBatchAsync<T,TKey>(
+        int startOffset,
+        int targetCount,
+        int maxPages,
+        Func<T,TKey> keyOf,
+        Func<T,bool>? accept,
+        IReadOnlySet<TKey>? alreadySeen,
+        IEqualityComparer<TKey>? comparer,
+        Func<int,CancellationToken,Task<SearchPage<T>>> fetchPage,
+        CancellationToken ct,
+        CancellationToken hardCancel) where TKey:notnull
+    {
+        targetCount=Math.Clamp(targetCount,1,200);
+        maxPages=Math.Clamp(maxPages,1,6);
+        var items=new List<T>(Math.Max(SearchPageSize,targetCount));
+        var seen=comparer!=null ? new HashSet<TKey>(comparer) : new HashSet<TKey>();
+        int usable=0;
+        int offset=startOffset;
+        int total=0;
+        bool hasMore=false;
+
+        for(int pageIndex=0;pageIndex<maxPages;pageIndex++)
+        {
+            if(ct.IsCancellationRequested)
+            {
+                if(pageIndex>0 && !hardCancel.IsCancellationRequested)
+                    return new(items,offset,offset<=MaxSearchOffset,Math.Max(total,offset));
+                ct.ThrowIfCancellationRequested();
+            }
+            SearchPage<T> page;
+            try
+            {
+                page=await fetchPage(offset,ct).ConfigureAwait(false);
+            }
+            catch(Exception ex) when(pageIndex>0 && !hardCancel.IsCancellationRequested && ArtistCatalog.Unavailable(ex))
+            {
+                // Keep items already fetched from earlier pages in this batch and
+                // preserve the raw cursor so the next scroll resumes seamlessly.
+                return new(items,offset,offset<=MaxSearchOffset,Math.Max(total,offset));
+            }
+
+            foreach(var item in page.Items)
+            {
+                var key=keyOf(item);
+                if(!seen.Add(key) || alreadySeen?.Contains(key)==true)continue;
+                items.Add(item);
+                if(accept==null || accept(item))usable++;
+            }
+
+            int prevOffset=offset;
+            offset=page.NextOffset;
+            total=Math.Max(total,page.Total);
+            hasMore=page.HasMore && offset>prevOffset && offset<=MaxSearchOffset;
+
+            if(!hasMore || usable>=targetCount)break;
+        }
+
+        return new(items,offset,hasMore,Math.Max(total,offset));
+    }
     private async Task<JsonElement> SearchCatalog(string term,string key,CancellationToken ct,int offset,
         bool includeUsers=false)
     {

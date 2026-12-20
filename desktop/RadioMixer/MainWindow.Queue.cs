@@ -7,6 +7,10 @@ public partial class MainWindow
 {
     private Mix? _playbackOrigin;
     private PendingPages? _pendingPages;
+    private const int RecentShuffleHistoryCap = 60;
+    private readonly List<long> _recentShuffleIds = [];
+    private readonly Dictionary<long, string> _recentShuffleKeys = [];
+    private int _recentShuffleProfileRevision = -1;
     // Both providers reuse the same favorites ID for every account. A desktop
     // session can outlive a linked library, including across launcher restarts.
     private string? _playbackFavoritesAccount;
@@ -152,7 +156,7 @@ public partial class MainWindow
         if(pages.Shuffle)
         {
             var queued=_queue.Select(t=>t.Id).ToHashSet();
-            tail=Shuffled(tail.Where(t=>!queued.Contains(t.Id)));
+            tail=SmartShuffled(tail.Where(t=>!queued.Contains(t.Id)),_queue.TakeLast(SmartShuffle.ArtistCooldown),_playbackOrigin);
         }
         _queue.AddRange(tail);
         if(!pages.Shuffle && order.By!=TrackField.Original)
@@ -187,5 +191,194 @@ public partial class MainWindow
         _originalOrder.RemoveAll(t=>removed.Contains(t.Id));
         _queue.RemoveAll(t=>removed.Contains(t.Id));
         if(_page==Page.Queue)QueuePage();
+    }
+
+    private static string SanitizeHistoryToken(string raw)
+    {
+        var sb=new System.Text.StringBuilder(Math.Min(raw.Length,48));
+        foreach(char c in raw)
+        {
+            if(char.IsAsciiLetterOrDigit(c) || c is '_' or '-')
+            {
+                sb.Append(c);
+                if(sb.Length>=48)break;
+            }
+        }
+        return sb.Length>0 ? sb.ToString() : "custom";
+    }
+
+    private string? ResolveHistoryStationId(Mix? source)
+    {
+        if(source==null)return null;
+        if(source.Id=="DJ_MIXER")return "DJ_MIXER";
+        if(Store.Stations.Any(s=>s.Id==source.Id))return source.Id;
+        if(RadioIdFor(source) is {Length:>0} radioId && Store.Stations.Any(s=>s.Id==radioId))return radioId;
+        return null;
+    }
+
+    private string? RadioHistoryPathFor(string? stationId)
+    {
+        if(string.IsNullOrEmpty(stationId) || Store.IsPersonal)return null;
+        string file=stationId=="DJ_MIXER" ? "RadioHistory.txt" : $"RadioHistory_{SanitizeHistoryToken(stationId)}.txt";
+        return Path.Combine(Store.DataDir,file);
+    }
+
+    private static List<(long Id,string NormKey)> ReadRadioHistoryEntries(string file)
+    {
+        var entries=new List<(long,string)>();
+        try
+        {
+            if(!File.Exists(file))return entries;
+            var info=new FileInfo(file);
+            if(info.Attributes.HasFlag(FileAttributes.ReparsePoint) || info.Length is <=0 or >512*1024)return entries;
+            using var stream=new FileStream(file,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete);
+            using var reader=new StreamReader(stream,System.Text.Encoding.UTF8);
+            while(reader.ReadLine() is { } line)
+            {
+                if(line.Length is 0 or >1024)continue;
+                int sep=line.IndexOf('|');
+                string idPart=sep<0 ? line : line[..sep];
+                string keyPart=sep<0 ? "" : line[(sep+1)..];
+                if(!long.TryParse(idPart,out long tid) || tid<=0)continue;
+                entries.Add((tid,keyPart));
+            }
+            if(entries.Count>300)entries.RemoveRange(0,entries.Count-300);
+        }
+        catch(Exception ex) when(ex is IOException or UnauthorizedAccessException) { }
+        return entries;
+    }
+
+    private void AppendStationRadioHistoryIfIdle(Track track)
+    {
+        if(_isolated || Store.IsPersonal || _link.Connected || _gameDetected || track.Id<=0)return;
+        string? stationId=ResolveHistoryStationId(_playbackOrigin);
+        string? path=RadioHistoryPathFor(stationId);
+        if(string.IsNullOrEmpty(path))return;
+        try
+        {
+            var entries=ReadRadioHistoryEntries(path);
+            if(entries.Count>0 && entries[^1].Id==track.Id)return;
+            string normKey=SmartShuffle.NormalizeTrackKey(track.Title,SmartShuffle.PrimaryArtistRaw(track));
+            entries.Add((track.Id,normKey));
+            while(entries.Count>300)entries.RemoveAt(0);
+            var sb=new System.Text.StringBuilder(entries.Count*40);
+            foreach(var (id,key) in entries)sb.Append(id).Append('|').Append(key).Append('\n');
+            Workspace.AtomicWrite(path,System.Text.Encoding.UTF8.GetBytes(sb.ToString()),durable:false);
+        }
+        catch(Exception ex) when(ex is IOException or UnauthorizedAccessException) { }
+    }
+
+    private void ClearRecentShuffleHistory()
+    {
+        _recentShuffleIds.Clear();
+        _recentShuffleKeys.Clear();
+        _recentShuffleProfileRevision=_profileRevision;
+    }
+
+    private void EnsureShuffleHistoryProfile()
+    {
+        if(_recentShuffleProfileRevision==_profileRevision)return;
+        ClearRecentShuffleHistory();
+    }
+
+    private void RecordShufflePlayed(Track track)
+    {
+        EnsureShuffleHistoryProfile();
+        if(track.Id<=0)return;
+        _recentShuffleIds.Remove(track.Id);
+        _recentShuffleIds.Add(track.Id);
+        while(_recentShuffleIds.Count>RecentShuffleHistoryCap)
+        {
+            long dropped=_recentShuffleIds[0];
+            _recentShuffleIds.RemoveAt(0);
+            _recentShuffleKeys.Remove(dropped);
+        }
+        string key=SmartShuffle.NormalizeTrackKey(track.Title,SmartShuffle.PrimaryArtistRaw(track));
+        if(key.Length>0)_recentShuffleKeys[track.Id]=key;
+        AppendStationRadioHistoryIfIdle(track);
+    }
+
+    private long[]? CaptureRecentShuffleIds()
+    {
+        EnsureShuffleHistoryProfile();
+        return _recentShuffleIds.Count>0 ? [.._recentShuffleIds] : null;
+    }
+
+    private void RestoreRecentShuffleIds(long[]? ids)
+    {
+        ClearRecentShuffleHistory();
+        if(ids is not {Length:>0})return;
+        int start=Math.Max(0,ids.Length-RecentShuffleHistoryCap);
+        for(int i=start;i<ids.Length;i++)
+        {
+            long id=ids[i];
+            if(id<=0)continue;
+            _recentShuffleIds.Remove(id);
+            _recentShuffleIds.Add(id);
+            if(Store.Tracks.TryGetValue(id,out var t))
+            {
+                string key=SmartShuffle.NormalizeTrackKey(t.Title,SmartShuffle.PrimaryArtistRaw(t));
+                if(key.Length>0)_recentShuffleKeys[id]=key;
+            }
+        }
+    }
+
+    private (List<long> OrderedIds,HashSet<string> SongKeys) CollectShuffleHistory(Mix? source,IReadOnlyList<Track>? preceding)
+    {
+        EnsureShuffleHistoryProfile();
+        var ordered=new List<long>(128);
+        var keys=new HashSet<string>(StringComparer.Ordinal);
+        void Push(long id,string? key)
+        {
+            if(id>0)
+            {
+                ordered.Remove(id);
+                ordered.Add(id);
+            }
+            if(!string.IsNullOrEmpty(key))keys.Add(key);
+        }
+
+        // 1. In-game persisted RadioHistory*.txt (if station-backed and not in private/personal profile)
+        if(RadioHistoryPathFor(ResolveHistoryStationId(source)) is { } historyPath)
+        {
+            foreach(var (id,key) in ReadRadioHistoryEntries(historyPath))Push(id,key);
+        }
+
+        // 2. Desktop listening history (Store.History is newest-first -> reverse to oldest-first)
+        for(int i=Store.History.Count-1;i>=0;i--)
+        {
+            var t=Store.History[i];
+            Push(t.Id,SmartShuffle.NormalizeTrackKey(t.Title,SmartShuffle.PrimaryArtistRaw(t)));
+        }
+
+        // 3. Current desktop session exact shuffle memory (oldest -> newest)
+        foreach(long id in _recentShuffleIds)
+        {
+            _recentShuffleKeys.TryGetValue(id,out var key);
+            Push(id,key);
+        }
+
+        // 4. Immediately preceding tracks right before this shuffle segment (highest recency)
+        if(preceding!=null)
+        {
+            foreach(var t in preceding)
+                Push(t.Id,SmartShuffle.NormalizeTrackKey(t.Title,SmartShuffle.PrimaryArtistRaw(t)));
+        }
+
+        return (ordered,keys);
+    }
+
+    private List<Track> SmartShuffled(IEnumerable<Track> tracks,IEnumerable<Track>? preceding=null,Mix? source=null)
+    {
+        var precedingList=preceding?.ToList();
+        var (orderedIds,songKeys)=CollectShuffleHistory(source??_playbackOrigin,precedingList);
+        return SmartShuffle.Shuffle(tracks,precedingList,orderedIds,songKeys);
+    }
+
+    private Track PickShuffleStart(IReadOnlyList<Track> tracks,Mix? source=null)
+    {
+        IReadOnlyList<Track>? preceding=_current is {Id:>0} cur ? [cur] : null;
+        var (orderedIds,songKeys)=CollectShuffleHistory(source??_playbackOrigin,preceding);
+        return SmartShuffle.PickStart(tracks,preceding,orderedIds,songKeys);
     }
 }

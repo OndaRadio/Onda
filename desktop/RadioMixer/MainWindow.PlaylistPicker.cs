@@ -94,15 +94,18 @@ public partial class MainWindow
         _refreshPlaylistRow?.Invoke(list);
         Run(async()=>
         {
+            Mix? syncPersonalAfterReturn=null;
             try
             {
                 var state=PlaylistStatus(list,song.Id);
+                bool rereadPersonal=false;
                 if(!state.Complete && (remove || !state.Present))
                 {
                     var full=await ReadPlaylistForEdit(state.List,provider,Life);
                     if(!Current())return;
                     RememberPlaylist(full);
                     state=(full,full.Tracks.Any(t=>t.Id==song.Id),true);
+                    rereadPersonal=personal;
                 }
                 if(state.Present!=remove)
                 {
@@ -113,6 +116,8 @@ public partial class MainWindow
                         _activeList=state.List;
                         DrawList(state.List);
                     }
+                    if(rereadPersonal && GameIntegrationEnabled && !provider.UsesV2)
+                        syncPersonalAfterReturn=state.List;
                     Notify(remove?Loc.T("TrackNoLongerInList"):Loc.F("AlreadyInPlaylist",state.List.Title)+".");
                     return;
                 }
@@ -155,8 +160,8 @@ public partial class MainWindow
                     updated=await provider.Change(list.Id,null,song,remove,Life);
                     if(!Current())return;
                     if(!SamePlaylist(updated,list))throw new HumanError(Loc.T("UnrecognizedPlaylist"));
-                    CacheMix(updated);
-                    ShowStations();
+                    if(GameIntegrationEnabled && OnWheel(updated.Id))PresentStation(updated);
+                    else{CacheMix(updated);ShowStations();}
                 }
                 if(_page==Page.Playlist && SamePlaylist(_activeList,updated))
                 {
@@ -189,6 +194,8 @@ public partial class MainWindow
             {
                 _playlistWrites.Remove(key);
                 if(Current())_refreshPlaylistRow?.Invoke(list);
+                if(syncPersonalAfterReturn is {} syncList && GameIntegrationEnabled && Current())
+                    Run(()=>AutoSyncMirroredStationAsync(syncList.Id,syncList.Title,[..syncList.Tracks]),true);
             }
         });
     }

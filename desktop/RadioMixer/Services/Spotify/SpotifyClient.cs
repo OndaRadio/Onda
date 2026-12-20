@@ -327,8 +327,17 @@ internal sealed class SpotifyClient
     }
 
     /// Fetches a user or public Spotify playlist's metadata and all tracks hydrated with exact ISRCs via TRACK_V4.
+    public Task<(SpotifyPlaylistInfo Info, List<SpotifyTrackInfo> Tracks)> GetPlaylistTracksAsync(
+        string playlistIdOrUrl,
+        CancellationToken ct = default,
+        Action<int, int>? onProgress = null) =>
+        GetPlaylistTracksAsync(playlistIdOrUrl, knownMetadata: null, ct, onProgress);
+
+    /// Incremental variant: reuses immutable track metadata (title/artist/ISRC/cover) from <paramref name="knownMetadata"/>
+    /// for unchanged track URIs and only fetches TRACK_V4 metadata for genuinely new URIs.
     public async Task<(SpotifyPlaylistInfo Info, List<SpotifyTrackInfo> Tracks)> GetPlaylistTracksAsync(
         string playlistIdOrUrl,
+        IReadOnlyDictionary<string, SpotifyTrackInfo>? knownMetadata,
         CancellationToken ct = default,
         Action<int, int>? onProgress = null)
     {
@@ -406,9 +415,43 @@ internal sealed class SpotifyClient
         if (!reachedEnd)
             throw new HumanError(Loc.T("PlaylistCheckIncompleteTryAgain"));
 
-        var metadata = await GetTracksMetadataAsync(rawEntries.Select(e => e.Uri), ct).ConfigureAwait(false);
-        if (rawEntries.Count > 0 && metadata.Count == 0)
-            throw new HumanError(Loc.T("PlaylistCheckIncompleteTryAgain"));
+        Dictionary<string, SpotifyTrackInfo> metadata;
+        if (knownMetadata is { Count: > 0 } && rawEntries.Count > 0)
+        {
+            metadata = new Dictionary<string, SpotifyTrackInfo>(rawEntries.Count, StringComparer.Ordinal);
+            var missingUris = new List<string>();
+            var seenMissing = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var entry in rawEntries)
+            {
+                if (metadata.ContainsKey(entry.Uri)) continue;
+                if (knownMetadata.TryGetValue(entry.Uri, out var cached) &&
+                    cached != null &&
+                    !string.IsNullOrWhiteSpace(cached.Title) &&
+                    !string.IsNullOrWhiteSpace(cached.Artist))
+                {
+                    metadata[entry.Uri] = cached;
+                }
+                else if (seenMissing.Add(entry.Uri))
+                {
+                    missingUris.Add(entry.Uri);
+                }
+            }
+            if (missingUris.Count > 0)
+            {
+                var fetched = await GetTracksMetadataAsync(missingUris, ct).ConfigureAwait(false);
+                if (fetched.Count == 0 && metadata.Count == 0)
+                    throw new HumanError(Loc.T("PlaylistCheckIncompleteTryAgain"));
+                foreach (var kv in fetched)
+                    metadata[kv.Key] = kv.Value;
+            }
+        }
+        else
+        {
+            metadata = await GetTracksMetadataAsync(rawEntries.Select(e => e.Uri), ct).ConfigureAwait(false);
+            if (rawEntries.Count > 0 && metadata.Count == 0)
+                throw new HumanError(Loc.T("PlaylistCheckIncompleteTryAgain"));
+        }
+
         var tracks = new List<SpotifyTrackInfo>(rawEntries.Count);
         foreach (var entry in rawEntries)
         {
