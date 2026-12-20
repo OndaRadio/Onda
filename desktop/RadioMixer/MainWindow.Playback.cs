@@ -644,22 +644,36 @@ public partial class MainWindow
         bool Shuffle,
         int ProfileRevision,
         long CapturedTickMs);
+    private sealed record DispatchedPcHandoff(long TrackId,long StartPositionMs,long DurationMs,long DispatchedTickMs);
     private PcToGameHandoff? _pcToGameHandoff;
     private PcToGameHandoff? _preservedDesktopBeforeGame;
+    private DispatchedPcHandoff? _dispatchedPcHandoff;
     private bool _pausedByGameLaunch;
     private bool _dispatchingPcHandoff;
+
+    internal static long ComputeHandoffStartPositionMs(long positionMs,long durationMs)
+    {
+        const long maxIpcPositionMs=86_400_000L;
+        if(positionMs<=0)return 0;
+        if(durationMs>2000)
+            return Math.Clamp(positionMs,0,Math.Min(maxIpcPositionMs,durationMs-2000));
+        if(durationMs>0)
+            return 0;
+        return positionMs<1500?0:Math.Min(positionMs,maxIpcPositionMs);
+    }
 
     private void ClearPcToGameHandoff()
     {
         _pcToGameHandoff=null;
         _preservedDesktopBeforeGame=null;
+        _dispatchedPcHandoff=null;
         _pausedByGameLaunch=false;
     }
 
     private PcToGameHandoff? CaptureCurrentDesktopHandoff()
     {
         if(_current is not {} song)return null;
-        long durMs=_player.Open ? _player.Duration : _resumePoint?.DurationMs ?? song.Seconds*1000L;
+        long durMs=_player.Open && _player.Duration>0 ? _player.Duration : _resumePoint?.DurationMs ?? song.Seconds*1000L;
         long posMs=_player.Open ? _player.Position : _resumePoint?.PositionMs ?? 0L;
         if(durMs>0) posMs=Math.Clamp(posMs,0,Math.Max(0,durMs-1));
         else if(posMs<0) posMs=0;
@@ -711,6 +725,7 @@ public partial class MainWindow
         _pausedByGameLaunch=false;
         _pcToGameHandoff=null;
         _preservedDesktopBeforeGame=null;
+        _dispatchedPcHandoff=null;
         if(wasPaused)NowPlaying(true);
     }
 
@@ -758,45 +773,122 @@ public partial class MainWindow
         else
             targetStation=PreferredActiveGameStation();
 
-        // Already playing the exact track on the target station -> do not restart it.
+        long startPosMs=handoff.Track.Id>0
+            ? ComputeHandoffStartPositionMs(handoff.PositionMs,handoff.DurationMs)
+            : 0L;
+
+        // Already playing the exact track on the target station at roughly the same timestamp -> do not restart it.
         if(state.Tuned && !state.Paused && handoff.Track.Id>0 && state.Id==handoff.Track.Id &&
-           string.Equals(state.StationId,targetStation,StringComparison.Ordinal))
+           string.Equals(state.StationId,targetStation,StringComparison.Ordinal) &&
+           (startPosMs==0 || Math.Abs(state.PositionMs-startPosMs)<=5000))
             return;
+
+        List<(object Payload,bool UsesPositionMs,string? NotifyStation)> candidates=[];
+        if(handoff.Track.Id>0)
+        {
+            if(startPosMs>0)
+            {
+                candidates.Add((new{cmd="play",id=handoff.Track.Id,station=targetStation,positionMs=startPosMs},true,targetStation));
+                if(targetStation!="DJ_MIXER")
+                    candidates.Add((new{cmd="play",id=handoff.Track.Id,positionMs=startPosMs},true,null));
+                candidates.Add((new{cmd="play",id=handoff.Track.Id,station=targetStation},false,targetStation));
+                if(targetStation!="DJ_MIXER")
+                    candidates.Add((new{cmd="play",id=handoff.Track.Id},false,null));
+            }
+            else
+            {
+                candidates.Add((new{cmd="play",id=handoff.Track.Id,station=targetStation},false,targetStation));
+                if(targetStation!="DJ_MIXER")
+                    candidates.Add((new{cmd="play",id=handoff.Track.Id},false,null));
+            }
+        }
+        else
+        {
+            candidates.Add((new{cmd="tune",station=targetStation},false,targetStation));
+        }
 
         int revision=_playRevision;
         _dispatchingPcHandoff=true;
+        var activeDispatch=handoff.Track.Id>0 && startPosMs>0
+            ? new DispatchedPcHandoff(handoff.Track.Id,startPosMs,handoff.DurationMs,Environment.TickCount64)
+            : null;
+        _dispatchedPcHandoff=activeDispatch;
         Run(async()=>{
+            bool succeeded=false;
+            bool usedPositionMs=false;
             try
             {
-                object primaryPayload=handoff.Track.Id>0
-                    ? new{cmd="play",id=handoff.Track.Id,station=targetStation}
-                    : new{cmd="tune",station=targetStation};
-                for(int attempt=0;attempt<4;attempt++)
+                foreach(var (payload,usesPos,notifyStation) in candidates)
                 {
-                    if(_shutting || !_link.Connected || !_link.HasLivePipe || revision!=_playRevision)return;
-                    try
+                    if(!usesPos && ReferenceEquals(_dispatchedPcHandoff,activeDispatch))
+                        _dispatchedPcHandoff=null;
+                    bool rejected=false;
+                    for(int attempt=0;attempt<4;attempt++)
                     {
-                        await _link.Send(primaryPayload,Life);
-                        if(!_shutting && revision==_playRevision)
-                            Notify(Loc.F("HandedOffToGame",StationTitle(targetStation)));
-                        return;
+                        if(_shutting || !_link.Connected || !_link.HasLivePipe || revision!=_playRevision)return;
+                        try
+                        {
+                            await _link.Send(payload,Life);
+                            succeeded=true;
+                            usedPositionMs=usesPos;
+                            if(!_shutting && revision==_playRevision && notifyStation!=null)
+                                Notify(Loc.F("HandedOffToGame",StationTitle(notifyStation)));
+                            return;
+                        }
+                        catch(HumanError ex) when((ex.Message==Loc.T("TuneInToStation") || ex.Message==Loc.T("WaitForTrackChange")) && attempt<3)
+                        {
+                            await Task.Delay(350,Life);
+                        }
+                        catch(HumanError ex) when(ex.Message==Loc.T("PluginRejectedCommand") && _link.Connected && _link.HasLivePipe)
+                        {
+                            rejected=true;
+                            break;
+                        }
                     }
-                    catch(HumanError ex) when((ex.Message==Loc.T("TuneInToStation") || ex.Message==Loc.T("WaitForTrackChange")) && attempt<3)
-                    {
-                        await Task.Delay(350,Life);
-                    }
-                    catch(HumanError ex) when(ex.Message==Loc.T("PluginRejectedCommand") && _link.Connected && targetStation!="DJ_MIXER")
-                    {
-                        // Station was added to RadioPlugin.json after the game booted; continue without switching to slot 0.
-                        if(handoff.Track.Id>0)
-                            await _link.Send(new{cmd="play",id=handoff.Track.Id},Life);
-                        return;
-                    }
+                    if(!rejected)break;
                 }
             }
             catch(Exception ex) when(ex is HumanError or OperationCanceledException){}
-            finally{_dispatchingPcHandoff=false;}
+            finally
+            {
+                _dispatchingPcHandoff=false;
+                if((!succeeded || !usedPositionMs) && ReferenceEquals(_dispatchedPcHandoff,activeDispatch))
+                {
+                    _dispatchedPcHandoff=null;
+                    if(!_shutting)TickClock();
+                }
+            }
         },silent:true);
+    }
+
+    private bool ShouldHoldPcHandoffClock(PlayState? live,out DispatchedPcHandoff held)
+    {
+        held=default!;
+        if(live==null)return false;
+        if(_dispatchedPcHandoff is {} pending)
+        {
+            if(live.FailedId==pending.TrackId)return false;
+            bool trackMatches=live.Id==pending.TrackId ||
+                (live.Id==0 && (live.PendingId==0 || live.PendingId==pending.TrackId));
+            if(!trackMatches || live.PositionMs>=pending.StartPositionMs)return false;
+            bool bufferingOrPending=_dispatchingPcHandoff ||
+                live.PendingId==pending.TrackId ||
+                live.Buffering ||
+                (!live.Tuned && live.Id==0 && live.PositionMs==0);
+            if(!bufferingOrPending)return false;
+            if(!_dispatchingPcHandoff && live.PendingId!=pending.TrackId &&
+               Environment.TickCount64-pending.DispatchedTickMs>20_000)
+                return false;
+            held=pending;
+            return true;
+        }
+        if(_pcToGameHandoff is { Track.Id: > 0 } queued && live.Id==0 && live.PositionMs==0 &&
+           ComputeHandoffStartPositionMs(queued.PositionMs,queued.DurationMs) is > 0 and var queuedStart)
+        {
+            held=new DispatchedPcHandoff(queued.Track.Id,queuedStart,queued.DurationMs,queued.CapturedTickMs);
+            return true;
+        }
+        return false;
     }
 
     private bool RestorePreservedDesktopAfterUntunedGame()
@@ -821,6 +913,7 @@ public partial class MainWindow
         if(_pendingGameHandoff is not {} pending || _gameDetected || _link.Connected)return false;
         _pendingGameHandoff=null;
         _pcToGameHandoff=null;
+        _dispatchedPcHandoff=null;
         _pausedByGameLaunch=false;
         if(_shutting || pending.Profile!=_profileRevision)
         {
@@ -975,6 +1068,7 @@ public partial class MainWindow
             _lastGameState=null;
             _lastAudibleGameState=null;
             _lastAudibleGameTickMs=0;
+            _dispatchedPcHandoff=null;
             // A timeout and a real exit both close the pipe. Keep Windows
             // routing until the process probe confirms the game is gone.
             if(wasConnected && (!_isolated || CheckGameHandoffInTest))
@@ -1028,6 +1122,16 @@ public partial class MainWindow
         {
             TryDispatchPcToGameHandoff(state);
         }
+        if(_dispatchedPcHandoff is {} dispatched)
+        {
+            bool handoffSettled=state.FailedId==dispatched.TrackId ||
+                (state.PendingId>0 && state.PendingId!=dispatched.TrackId) ||
+                (state.Id==dispatched.TrackId &&
+                 (state.PositionMs>=dispatched.StartPositionMs || (!state.Buffering && state.PendingId==0 && state.PositionMs>0))) ||
+                (!_dispatchingPcHandoff && state.Id>0 && state.Id!=dispatched.TrackId && state.PendingId!=dispatched.TrackId) ||
+                (!_dispatchingPcHandoff && state.PendingId!=dispatched.TrackId && Environment.TickCount64-dispatched.DispatchedTickMs>20_000);
+            if(handoffSettled)_dispatchedPcHandoff=null;
+        }
         if(_repeatButton.IsEnabled || _activeOrder!=(state.ShuffleSupported?state.Shuffle:Store.Prefs.Shuffle))UpdateOrder();
         UpdateAudioControls();
         if(_linkMessage!=_link.Notice){_linkMessage=_link.Notice;if(_linkMessage.Length>0)Notify(_linkMessage);}
@@ -1080,8 +1184,13 @@ public partial class MainWindow
             if(_page==Page.Queue)QueuePage();NowPlaying(true);return;
         }
         var saved=HasResumePoint?_resumePoint:null;
-        long ms=_link.Current?.PositionMs??saved?.PositionMs??_player.Position;
-        long total=_link.Current is {DurationMs:>0} st ? st.DurationMs : _player.Open?_player.Duration:saved?.DurationMs??(_current?.Seconds??0)*1000L;
+        var live=_link.Current;
+        bool holdingHandoff=ShouldHoldPcHandoffClock(live,out var heldHandoff);
+        long ms=holdingHandoff ? heldHandoff.StartPositionMs : live?.PositionMs??saved?.PositionMs??_player.Position;
+        long total=live is {DurationMs:>0} st ? st.DurationMs
+            : _dispatchedPcHandoff is {DurationMs:>0} disp && (live?.Id==0 || live?.Id==disp.TrackId || live?.PendingId==disp.TrackId) ? disp.DurationMs
+            : holdingHandoff && heldHandoff.DurationMs>0 ? heldHandoff.DurationMs
+            : _player.Open?_player.Duration:saved?.DurationMs??(_current?.Seconds??0)*1000L;
         var value=total>0?Math.Clamp((double)ms/total,0,1):0;
         if(_dragging && !CurrentScrub)ReleaseScrub();
         if(!_dragging && Math.Abs(Progress.Value-value)>1e-6)Progress.Value=value;
@@ -1179,6 +1288,10 @@ public partial class MainWindow
         long position=Math.Min(total-1,(long)Math.Round(total*Progress.Value));
         if(_resumePoint is {} mark)_resumePoint=mark with { PositionMs=position };
         else Safe(()=>_player.Seek((double)position/total));
+        if(_pcToGameHandoff is {} pendingHandoff && _current?.Id==pendingHandoff.Track.Id)
+            _pcToGameHandoff=pendingHandoff with { PositionMs=position, DurationMs=total };
+        if(_preservedDesktopBeforeGame is {} preservedHandoff && _current?.Id==preservedHandoff.Track.Id)
+            _preservedDesktopBeforeGame=preservedHandoff with { PositionMs=position, DurationMs=total };
         UpdateDiscordPresence();
         TickClock();
     }

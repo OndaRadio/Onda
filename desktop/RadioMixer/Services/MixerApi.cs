@@ -750,6 +750,36 @@ internal sealed partial class MixerApi : IDisposable
         return album with {Tracks=[]};
     }
 
+    internal const int ArtistTopTracksPageSize=100;
+    internal const int ArtistSupplementSearchPageSize=50;
+
+    internal Task<JsonElement> ArtistProfileRaw(long id,CancellationToken ct) =>
+        !CanSearchArtists || id<=0
+            ? Task.FromResult(default(JsonElement))
+            : Call($"/artist/?id={id}",ct);
+
+    internal Task<JsonElement> ArtistCatalogRaw(long id,int limit,int offset,bool tracksOnly,CancellationToken ct)
+    {
+        if(!CanSearchArtists || id<=0 || offset<0)return Task.FromResult(default(JsonElement));
+        int size=Math.Clamp(limit,1,ArtistTopTracksPageSize);
+        string mode=tracksOnly?"&tracks_only=true":"";
+        return Call($"/artist/?f={id}&skip_tracks=true{mode}&limit={size}&offset={offset}",ct);
+    }
+
+    internal Task<JsonElement> ArtistTrackSearchRaw(string term,int limit,int offset,CancellationToken ct)
+    {
+        term=term.Trim();
+        if(!CanSearchArtists || term.Length==0 || offset<0 || offset>MaxSearchOffset)
+            return Task.FromResult(default(JsonElement));
+        int size=Math.Clamp(limit,1,100);
+        return Call($"/search/?s={Q(term)}&limit={size}&offset={offset}",ct);
+    }
+
+    internal Task<JsonElement> AlbumTracksRaw(long id,CancellationToken ct) =>
+        !CanSearchCatalog || Origin!=Endpoints.Existing || id<=0
+            ? Task.FromResult(default(JsonElement))
+            : Call($"/album/?id={id}&limit=100&offset=0",ct);
+
     private async Task<SearchPage<Mix>> SearchCollections(string term,bool albums,CancellationToken ct,
         int offset,bool includeUsers)
     {

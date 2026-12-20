@@ -10,6 +10,8 @@ public partial class MainWindow
 {
     private const int ArtistReleaseBatch=48;
     private const double ArtistReleaseScrollThreshold=320;
+    private const double ArtistTrackScrollThreshold=320;
+    private const int MaxArtistTrackAutoFills=2;
 
     private sealed class ArtistView(ArtistCredit credit,Track? seed,List<Track> local,string portrait)
     {
@@ -20,6 +22,16 @@ public partial class MainWindow
         public ArtistCatalog? Catalog {get;set;}
         public bool Releases {get;set;}
         public int Shown {get;set;}=ArtistReleaseBatch;
+        public bool LoadingMore {get;set;}
+        public bool MoreFailed {get;set;}
+        public int LoadMoreSerial {get;set;}
+        public int RenderGeneration {get;set;}
+        public int TrackAutoFillCount {get;set;}
+        public int TrackEmptyBatches {get;set;}
+        public TextBlock? DetailText {get;set;}
+        public Grid? FooterHost {get;set;}
+        public ListBox? RenderedTrackList {get;set;}
+        public HashSet<long> RenderedTrackIds {get;}=[];
     }
 
     private ArtistView? _artistView;
@@ -45,12 +57,21 @@ public partial class MainWindow
         if(_page!=Page.Artist)return;
         _activeList=null;
         _artistView=view;
+        view.LoadMoreSerial++;
+        view.LoadingMore=false;
+        view.MoreFailed=false;
         if(view.Catalog!=null || Store.InvalidConfig || !_api.CanSearchArtists || (Store.RequiresProfile && !_api.SignedIn))
         {
             DrawArtist(view);
             return;
         }
         LoadArtist(view);
+    }
+
+    private List<Track> AvailableArtistTracks(ArtistView view)
+    {
+        var tracks=view.Catalog?.Top.Where(IsTrackAvailable).ToList()??[];
+        return tracks.Count>0?tracks:view.Local.Where(IsTrackAvailable).ToList();
     }
 
     private void LoadArtist(ArtistView view)
@@ -62,12 +83,17 @@ public partial class MainWindow
         Run(async()=>
         {
             ArtistCatalog? catalog=null;
-            try { catalog=await ArtistCatalog.Load(api,view.Credit,view.Seed,ct); }
+            try { catalog=await ArtistCatalog.Load(api,view.Credit,view.Seed,ct,IsTrackAvailable); }
             catch(Exception ex) when(ArtistCatalog.Unavailable(ex)) { }
             if(ct.IsCancellationRequested || _shutting || _page!=Page.Artist || _artistView!=view ||
                 _profileRevision!=revision || api!=_api)return;
-            if(catalog!=null)ObserveCatalogTracks(catalog.Top);
+            if(catalog!=null)ObserveCatalogTracks(catalog.InitialObserved.Count>0?catalog.InitialObserved:catalog.Top);
             view.Catalog=catalog;
+            view.LoadMoreSerial++;
+            view.LoadingMore=false;
+            view.MoreFailed=false;
+            view.TrackAutoFillCount=0;
+            view.TrackEmptyBatches=0;
             DrawArtist(view,failed:catalog==null);
         });
     }
@@ -90,7 +116,11 @@ public partial class MainWindow
                 (ArtistCatalog.NormalizeReleaseKeyText(m.Title) is not {Length:>0} key || coveredLocalTitles.Add(key)));
         var releases=catalogReleases.Concat(extraLocal).ToList();
         _visibleTracks=[];_trackList=null;
-        var page=GridOf("*","auto auto *");
+        view.RenderedTrackList=null;
+        view.RenderedTrackIds.Clear();
+        int generation=++view.RenderGeneration;
+
+        var page=GridOf("*","auto auto * auto");
         var top=GridOf("auto * auto","auto auto").Spaced(0,0,0,10).Put(page);
         string portrait=catalog?.Portrait is { Length:>0 } picture?picture:view.Portrait;
         FrameworkElement photo=portrait.Length>0
@@ -101,11 +131,11 @@ public partial class MainWindow
         var label=Text(Loc.T("Artist").ToUpper(Loc.Culture),10.5,"Signal",700);
         var name=Text(view.Credit.Name,30,"Text",750).Spaced(0,2,0,3);
         name.ToolTip=view.Credit.Name;
-        var subtitle=loading?Loc.T("SearchingTheCatalog"):failed?Loc.T("ShowingTracksAvailableOnThisPc"):Format.Count(tracks.Count);
-        if(!loading && !failed && PlaylistTime(tracks) is {Length:>0} runningTime)
-            subtitle+="  ·  "+runningTime;
-        var detail=Text(subtitle,12.5,"Muted");
+        var detail=Text("",12.5,"Muted");
+        AutomationProperties.SetAutomationId(detail,"ArtistSubtitle");
         if(failed)detail.TextWrapping=TextWrapping.Wrap;
+        view.DetailText=detail;
+        UpdateArtistSubtitle(view,tracks,loading,failed);
         var identity=V(label,name,detail);
         identity.VerticalAlignment=VerticalAlignment.Center;
         identity.Spaced(16,0,16).Put(top,1);
@@ -113,8 +143,18 @@ public partial class MainWindow
         actions.HorizontalAlignment=HorizontalAlignment.Left;
         if(tracks.Count>0)
         {
-            PlaylistPill(PlayCaption,()=>StartFrom(tracks[0],tracks,false),NeedsPlaybackConsent?"arrow-up-right":"play",true).Put(actions);
-            PlaylistPill(Loc.T("Shuffle"),()=>StartFrom(PickShuffleStart(tracks,null),tracks,true),"shuffle").Spaced(8).Put(actions);
+            var playBtn=PlaylistPill(PlayCaption,()=>
+            {
+                var current=AvailableArtistTracks(view);
+                if(current.Count>0)StartFrom(current[0],current,false);
+            },NeedsPlaybackConsent?"arrow-up-right":"play",true).Put(actions);
+            AutomationProperties.SetAutomationId(playBtn,"ArtistPlay");
+            var shuffleBtn=PlaylistPill(Loc.T("Shuffle"),()=>
+            {
+                var current=AvailableArtistTracks(view);
+                if(current.Count>0)StartFrom(PickShuffleStart(current,null),current,true);
+            },"shuffle").Spaced(8).Put(actions);
+            AutomationProperties.SetAutomationId(shuffleBtn,"ArtistShuffle");
         }
         if(failed)IconButton("refresh-cw",Loc.T("Retry"),()=>LoadArtist(view)).Spaced(tracks.Count>0?8:0).Put(actions);
         // Use the translated buttons' measured width and the space between the
@@ -153,11 +193,238 @@ public partial class MainWindow
         }
         Tab(0,Loc.T(catalog?.Top.Count>0?"PopularTracks":"Tracks"),false);
         Tab(1,Loc.T("AlbumsAndSingles")+(releases.Count>0?"  ·  "+releases.Count.ToString("N0",Loc.Culture):""),true);
-        if(!view.Releases)TrackTable(page,tracks,Loc.T("NoLocalTracks"),2);
+
+        var footer=GridOf().Put(page,0,3);
+        view.FooterHost=footer;
+
+        if(!view.Releases)
+        {
+            TrackTable(page,tracks,Loc.T("NoLocalTracks"),2);
+            view.RenderedTrackList=_trackList;
+            foreach(var song in _visibleTracks)view.RenderedTrackIds.Add(song.Id);
+            if(_trackList is {} table)
+            {
+                AttachArtistTracksInfiniteScroll(table,view,generation);
+                _=Dispatcher.InvokeAsync(()=>
+                {
+                    if(!_shutting && _page==Page.Artist && _artistView==view && !view.Releases &&
+                        generation==view.RenderGeneration && ReferenceEquals(table,_trackList))
+                        CheckArtistTracksViewport(view,FindScroll(table),generation,userScrolled:false);
+                },System.Windows.Threading.DispatcherPriority.Loaded);
+            }
+            UpdateArtistFooter(view);
+        }
         else if(releases.Count==0)
+        {
+            footer.Visibility=Visibility.Collapsed;
             Empty(loading?Loc.T("Loading"):Loc.T("NoLocalAlbums"),view.Credit.Name,"disc-3").Put(page,0,2);
-        else ArtistReleases(view,releases).Put(page,0,2);
+        }
+        else
+        {
+            footer.Visibility=Visibility.Collapsed;
+            ArtistReleases(view,releases).Put(page,0,2);
+        }
         OtherView.Content=page;
+    }
+
+    private void UpdateArtistSubtitle(ArtistView view,IReadOnlyList<Track> tracks,bool loading=false,bool failed=false)
+    {
+        if(view.DetailText is not {} detail)return;
+        string subtitle=loading?Loc.T("SearchingTheCatalog"):failed?Loc.T("ShowingTracksAvailableOnThisPc"):Format.Count(tracks.Count);
+        if(!loading && !failed && PlaylistTime(tracks) is {Length:>0} runningTime)
+            subtitle+="  ·  "+runningTime;
+        detail.Text=subtitle;
+    }
+
+    private void UpdateArtistFooter(ArtistView view)
+    {
+        if(view!=_artistView || view.FooterHost is not {} footer)return;
+        footer.Children.Clear();
+        if(view.Releases || view.RenderedTrackList is not { Items.Count: >0 })
+        {
+            footer.Visibility=Visibility.Collapsed;
+            return;
+        }
+        if(view.LoadingMore)
+        {
+            var loading=H(Icon("loader",13,"Muted"),Text(Loc.T("Loading"),12,"Muted",500).Spaced(6));
+            loading.HorizontalAlignment=HorizontalAlignment.Center;
+            loading.Spaced(0,6,0,2).Put(footer);
+            AutomationProperties.SetAutomationId(loading,"ArtistTracksLoadingMore");
+            footer.Visibility=Visibility.Visible;
+            return;
+        }
+        if(view.MoreFailed && view.Catalog?.HasMoreTracks==true)
+        {
+            var retry=ActionButton(Loc.T("Retry"),()=>
+            {
+                if(view!=_artistView || _page!=Page.Artist)return;
+                view.TrackEmptyBatches=0;
+                LoadMoreArtistTracks(view);
+            },"refresh-cw","Input",28);
+            AutomationProperties.SetAutomationId(retry,"ArtistTracksRetry");
+            var bar=H(Icon("cloud-off",13,"Muted"),
+                Text(Loc.T("CheckYourConnectionOrTryAgain"),12,"Muted",500).Spaced(6,0,10,0),retry);
+            bar.HorizontalAlignment=HorizontalAlignment.Center;
+            bar.Spaced(0,6,0,2).Put(footer);
+            footer.Visibility=Visibility.Visible;
+            return;
+        }
+        footer.Visibility=Visibility.Collapsed;
+    }
+
+    private void AttachArtistTracksInfiniteScroll(ListBox table,ArtistView view,int generation)
+    {
+        ScrollViewer? viewer=null;
+        table.AddHandler(ScrollViewer.ScrollChangedEvent,new ScrollChangedEventHandler((_,e)=>
+        {
+            if(e.OriginalSource is not ScrollViewer sv)return;
+            viewer=sv;
+            if(e.VerticalChange<0)return;
+            CheckArtistTracksViewport(view,sv,generation,userScrolled:e.VerticalChange>0);
+        }));
+        table.SizeChanged+=(_,_)=>
+        {
+            viewer??=FindScroll(table);
+            if(viewer!=null)CheckArtistTracksViewport(view,viewer,generation,userScrolled:false);
+        };
+        table.Loaded+=(_,_)=>
+        {
+            viewer??=FindScroll(table);
+            if(viewer!=null)CheckArtistTracksViewport(view,viewer,generation,userScrolled:false);
+        };
+    }
+
+    private void CheckArtistTracksViewport(ArtistView view,ScrollViewer? viewer,int generation,bool userScrolled)
+    {
+        if(viewer==null || _shutting || _page!=Page.Artist || _artistView!=view || view.Releases)return;
+        if(generation!=view.RenderGeneration)return;
+        if(view.LoadingMore || view.MoreFailed)return;
+        if(view.Catalog is not { HasMoreTracks: true })return;
+        if(Store.InvalidConfig || !_api.CanSearchArtists || (Store.RequiresProfile && !_api.SignedIn))return;
+        if(viewer.ViewportHeight<=0 || viewer.ExtentHeight<=0)return;
+
+        if(userScrolled)
+        {
+            view.TrackAutoFillCount=0;
+            view.TrackEmptyBatches=0;
+        }
+        else if(view.TrackEmptyBatches>=2)
+        {
+            return;
+        }
+
+        bool shortViewport=viewer.ScrollableHeight<=0 ||
+            viewer.VerticalOffset<=0 && viewer.ExtentHeight<=viewer.ViewportHeight+ArtistTrackScrollThreshold;
+        if(shortViewport && !userScrolled)
+        {
+            if(view.TrackAutoFillCount>=MaxArtistTrackAutoFills)return;
+            view.TrackAutoFillCount++;
+        }
+        else if(viewer.VerticalOffset+viewer.ViewportHeight<viewer.ExtentHeight-ArtistTrackScrollThreshold)
+        {
+            return;
+        }
+
+        LoadMoreArtistTracks(view);
+    }
+
+    private void LoadMoreArtistTracks(ArtistView view)
+    {
+        if(_shutting || _page!=Page.Artist || _artistView!=view || view.LoadingMore)return;
+        if(view.Catalog is not { HasMoreTracks: true } catalog)return;
+        if(Store.InvalidConfig || !_api.CanSearchArtists || (Store.RequiresProfile && !_api.SignedIn))return;
+
+        var ct=PageToken();
+        var api=_api;
+        var revision=_profileRevision;
+        int generation=view.RenderGeneration;
+        int serial=++view.LoadMoreSerial;
+        view.LoadingMore=true;
+        view.MoreFailed=false;
+        UpdateArtistFooter(view);
+
+        Run(async()=>
+        {
+            ArtistTracksBatch? batch=null;
+            bool failed=false;
+            try
+            {
+                batch=await catalog.LoadMoreAsync(api,ct,IsTrackAvailable);
+            }
+            catch(Exception ex) when(ArtistCatalog.Unavailable(ex))
+            {
+                failed=!ct.IsCancellationRequested;
+            }
+            finally
+            {
+                if(!_shutting && view.LoadMoreSerial==serial)view.LoadingMore=false;
+            }
+
+            if(ct.IsCancellationRequested || _shutting || _page!=Page.Artist || _artistView!=view ||
+                _profileRevision!=revision || api!=_api || view.Catalog!=catalog || view.LoadMoreSerial!=serial)
+                return;
+
+            if(failed || batch==null)
+            {
+                view.MoreFailed=true;
+                UpdateArtistFooter(view);
+                return;
+            }
+
+            view.MoreFailed=false;
+            if(batch.RawObserved.Count>0)ObserveCatalogTracks(batch.RawObserved);
+            AppendArtistTracks(view,batch.Added,generation);
+        });
+    }
+
+    private void AppendArtistTracks(ArtistView view,IReadOnlyList<Track> newlyAdded,int generation)
+    {
+        if(_shutting || _page!=Page.Artist || _artistView!=view)return;
+        if(view.Releases)
+        {
+            UpdateArtistSubtitle(view,AvailableArtistTracks(view));
+            UpdateArtistFooter(view);
+            return;
+        }
+        if(view.RenderedTrackList is not {} table || !ReferenceEquals(table,_trackList) ||
+            table.ItemsSource is not ObservableCollection<TrackItem> rows)
+        {
+            if(AvailableArtistTracks(view).Count>0)DrawArtist(view);
+            else UpdateArtistFooter(view);
+            return;
+        }
+
+        int added=0;
+        foreach(var song in newlyAdded)
+        {
+            if(!IsTrackAvailable(song) || !view.RenderedTrackIds.Add(song.Id))continue;
+            _visibleTracks.Add(song);
+            rows.Add(new TrackItem(song,rows.Count+1,song.Id==_current?.Id,IsSaved(song),CanFavorite));
+            added++;
+        }
+
+        if(added>0)
+        {
+            view.TrackEmptyBatches=0;
+            UpdateArtistSubtitle(view,_visibleTracks);
+            if(SelectionBar.IsVisible)UpdateSelectionBar();
+        }
+        else if(!view.MoreFailed)
+        {
+            view.TrackEmptyBatches++;
+        }
+
+        UpdateArtistFooter(view);
+        if(!view.MoreFailed && view.Catalog?.HasMoreTracks==true)
+        {
+            _=Dispatcher.InvokeAsync(()=>
+            {
+                if(!_shutting && _page==Page.Artist && _artistView==view && !view.Releases &&
+                    generation==view.RenderGeneration && ReferenceEquals(table,_trackList))
+                    CheckArtistTracksViewport(view,FindScroll(table),generation,userScrolled:false);
+            },System.Windows.Threading.DispatcherPriority.Loaded);
+        }
     }
 
     private ScrollViewer ArtistReleases(ArtistView view,List<Mix> releases)
