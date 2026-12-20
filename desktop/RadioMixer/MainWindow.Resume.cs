@@ -183,10 +183,7 @@ public partial class MainWindow
                 if (prepared.Source?.Kind is ListKind.Favorites or ListKind.SpotifyFavorites)
                     _playbackFavoritesAccount = saved.Source?.FavoritesAccount;
                 if (saved.Shuffle is { } shuffle)
-                {
-                    if (_playingDjMix) _djShuffle = shuffle;
-                    else Store.Prefs.Shuffle = shuffle;
-                }
+                    Store.Prefs.Shuffle = shuffle;
                 RestoreRecentShuffleIds(saved.RecentShuffleIds);
                 if (_playbackOrigin?.Kind is ListKind.Personal or ListKind.Favorites &&
                     saved.More is { Received: > 0 and <= PlaybackSession.QueueLimit, Filter.Length: <= 128 })

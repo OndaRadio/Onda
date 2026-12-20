@@ -900,7 +900,7 @@ public partial class MainWindow
                 flushFilter?.Invoke();
                 if(_visibleTracks.Count==0){Notify(Loc.T("NoTracksMatchThisFilter"));return;}
                 var first=shuffle?PickShuffleStart(_visibleTracks,m):_visibleTracks[0];
-                if(!dj && (!GameIntegrationEnabled || !_link.Connected) && Store.Prefs.Shuffle!=shuffle){Store.Prefs.Shuffle=shuffle;SaveSoon();UpdateOrder();}
+                if((!GameIntegrationEnabled || !_link.Connected) && Store.Prefs.Shuffle!=shuffle){Store.Prefs.Shuffle=shuffle;SaveSoon();UpdateOrder();}
                 StartFrom(first,_visibleTracks,shuffle);
             }
             void Playback(string label,bool shuffle)

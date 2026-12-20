@@ -39,7 +39,6 @@ public partial class MainWindow
         _playbackFavoritesAccount=FavoritesAccount(source);
         _playingDjMix=source is {Kind:ListKind.Radio,Id:"DJ_MIXER"} || (source==null && djMix);
         _djQueueSelection=null;
-        _djShuffle=false;
     }
 
     private void ClearPlaybackQueue()

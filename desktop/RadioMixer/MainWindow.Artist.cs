@@ -143,17 +143,17 @@ public partial class MainWindow
         actions.HorizontalAlignment=HorizontalAlignment.Left;
         if(tracks.Count>0)
         {
-            var playBtn=PlaylistPill(PlayCaption,()=>
+            void BeginArtist(bool shuffle)
             {
                 var current=AvailableArtistTracks(view);
-                if(current.Count>0)StartFrom(current[0],current,false);
-            },NeedsPlaybackConsent?"arrow-up-right":"play",true).Put(actions);
+                if(current.Count==0)return;
+                var first=shuffle?PickShuffleStart(current,null):current[0];
+                if((!GameIntegrationEnabled || !_link.Connected) && Store.Prefs.Shuffle!=shuffle){Store.Prefs.Shuffle=shuffle;SaveSoon();UpdateOrder();}
+                StartFrom(first,current,shuffle);
+            }
+            var playBtn=PlaylistPill(PlayCaption,()=>BeginArtist(false),NeedsPlaybackConsent?"arrow-up-right":"play",true).Put(actions);
             AutomationProperties.SetAutomationId(playBtn,"ArtistPlay");
-            var shuffleBtn=PlaylistPill(Loc.T("Shuffle"),()=>
-            {
-                var current=AvailableArtistTracks(view);
-                if(current.Count>0)StartFrom(PickShuffleStart(current,null),current,true);
-            },"shuffle").Spaced(8).Put(actions);
+            var shuffleBtn=PlaylistPill(Loc.T("Shuffle"),()=>BeginArtist(true),"shuffle").Spaced(8).Put(actions);
             AutomationProperties.SetAutomationId(shuffleBtn,"ArtistShuffle");
         }
         if(failed)IconButton("refresh-cw",Loc.T("Retry"),()=>LoadArtist(view)).Spaced(tracks.Count>0?8:0).Put(actions);

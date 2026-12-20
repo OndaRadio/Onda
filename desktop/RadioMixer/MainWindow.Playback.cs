@@ -22,9 +22,8 @@ public partial class MainWindow
     private bool GameAudio=>GameIntegrationEnabled && (_link.Connected||_awaitingGame!=null);
     private bool _changingShuffle;
     private bool _playingDjMix,_refillingDjMix;
-    private bool _djShuffle;
     private List<Track>? _djQueueSelection;
-    private bool DesktopShuffle=>_playingDjMix?_djShuffle:Store.Prefs.Shuffle;
+    private bool DesktopShuffle=>Store.Prefs.Shuffle;
     private long _warmedTrackId,_warmingTrackId;
     private readonly Dictionary<(long TrackId,string Quality,int ProfileRevision),long> _prewarmFailCooldownUntil=[];
     private bool? _awaitingOrder;
@@ -164,8 +163,8 @@ public partial class MainWindow
             });
             return;
         }
-        if(_playingDjMix && !_link.Connected)_djShuffle=!_djShuffle;
-        else {Store.Prefs.Shuffle=!Store.Prefs.Shuffle;SaveSoon();}
+        Store.Prefs.Shuffle=!Store.Prefs.Shuffle;
+        SaveSoon();
         UpdateOrder();
         if(_link.Connected){Notify(Loc.T("PluginShuffleInfo"));return;}
         if(_pendingPages is {} tail)_pendingPages=tail with {Shuffle=Store.Prefs.Shuffle};
@@ -316,8 +315,7 @@ public partial class MainWindow
         if(i<0){rows.Insert(0,start);i=0;}
         bool supports=_link.Current?.ShuffleSupported==true;
         bool dj=ReferenceEquals(collection,_djMixTracks) || origin is {Kind:ListKind.Radio,Id:"DJ_MIXER"};
-        // A shuffled personal playlist must not reshuffle the programmed set.
-        bool random=shuffle??(!dj && (supports?_link.Current!.Shuffle:Store.Prefs.Shuffle));
+        bool random=shuffle??(supports?_link.Current!.Shuffle:Store.Prefs.Shuffle);
         if(!_link.Connected && !DesktopPlayback)
         {
             if(!GameIntegrationEnabled)
@@ -334,7 +332,7 @@ public partial class MainWindow
         if(!ReferenceEquals(collection,_queue))
         {
             SetPlaybackOrigin(origin,ReferenceEquals(collection,_djMixTracks));
-            if(_playingDjMix){_djQueueSelection=_djMixTracks;_djShuffle=random;}
+            if(_playingDjMix)_djQueueSelection=_djMixTracks;
             if(!_link.Connected && _activeOrder!=DesktopShuffle)UpdateOrder();
         }
         _followingPlaylist=DesktopPlayback && _page==Page.Playlist && _viewTask is {} source && _readingPlaylist==source &&
@@ -578,7 +576,7 @@ public partial class MainWindow
             var fresh=DjProgramme.Sequence([recs],Store.History,[],25,_queue);
             if(fresh.Count==0)return;
             _originalOrder.AddRange(fresh);
-            _queue.AddRange(_djShuffle?SmartShuffled(fresh,_queue):fresh);
+            _queue.AddRange(DesktopShuffle?SmartShuffled(fresh,_queue):fresh);
             if(ReferenceEquals(selection,_djMixTracks))_djMixTracks.AddRange(fresh);
             foreach(var t in fresh)Store.Tracks[t.Id]=t;
             if(_page==Page.Queue)AppendQueuedRows();
