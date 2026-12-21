@@ -630,7 +630,7 @@ public partial class MainWindow : Window
             {e.Handled=true;filter.Clear();return;}
             if(SelectionBar.IsVisible){e.Handled=true;DismissTrackSelection();return;}
         }
-        if(e.Key==Key.Escape){e.Handled=true;Back();Keyboard.ClearFocus();return;}
+        if(e.Key==Key.Escape){e.Handled=true;Back();FocusWindowHost();return;}
         if(Overlay.IsVisible)return;
         if(ctrl && e.Key==Key.F && _page==Page.Playlist && _playlistFilter is {} local)
         {e.Handled=true;local.Focus();local.SelectAll();return;}
@@ -744,6 +744,7 @@ public partial class MainWindow : Window
         for(int i=0;i<3;i++)Surface.Children[i].IsEnabled=true;
         var f=_onClose;_onClose=null;f?.Invoke();
         if(_focusBefore is UIElement {IsVisible:true} el && el!=SearchBox)el.Focus();
+        else FocusWindowHost();
         _focusBefore=null;
     }
     private void OverlayDown(object s,MouseButtonEventArgs e){if(ReferenceEquals(e.OriginalSource,Overlay) && _dismissDialogOnBackdrop)EndDialog();}

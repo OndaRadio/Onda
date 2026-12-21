@@ -1739,20 +1739,20 @@ public partial class MainWindow
     private bool CanScrubDesktop => !_shutting && !GameAudio && _loadingAudio==null &&
         (_player.CanSeek && _player.Duration>0 || HasResumePoint && _resumePoint is { DurationMs:>0 });
     private bool CurrentScrub => _scrubRevision==_playRevision && CanScrubDesktop;
+    private void FocusWindowHost()
+    {
+        if(!ReferenceEquals(FocusManager.GetFocusedElement(this),this))
+            FocusManager.SetFocusedElement(this,this);
+        if(!_isolated && (IsActive || IsKeyboardFocusWithin) && !ReferenceEquals(Keyboard.FocusedElement,this))
+            Keyboard.Focus(this);
+    }
     private void ClearProgressFocus()
     {
-        if(ReferenceEquals(FocusManager.GetFocusedElement(this),Progress))
-            FocusManager.SetFocusedElement(this,null);
-        if(Progress.IsKeyboardFocusWithin)
-            Keyboard.ClearFocus();
+        if(ReferenceEquals(FocusManager.GetFocusedElement(this),Progress) || Progress.IsKeyboardFocusWithin ||
+           (!_isolated && IsActive && Keyboard.FocusedElement==null))
+            FocusWindowHost();
     }
-    private void ReleaseScrubFocus()
-    {
-        if(FocusManager.GetFocusedElement(this)!=null)
-            FocusManager.SetFocusedElement(this,null);
-        if(Keyboard.FocusedElement!=null)
-            Keyboard.ClearFocus();
-    }
+    private void ReleaseScrubFocus() => FocusWindowHost();
     private void ScrubStart(object s,MouseButtonEventArgs e)
     {
         ReleaseScrubFocus();

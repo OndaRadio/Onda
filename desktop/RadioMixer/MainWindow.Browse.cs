@@ -166,7 +166,7 @@ public partial class MainWindow
     private void ClearTerm()
     {
         _typing?.Cancel();_clearing=true;SearchBox.Clear();_term="";_searchPage=0;_searchType="Top";_clearing=false;
-        if(SearchBox.IsKeyboardFocused)Keyboard.ClearFocus();
+        if(SearchBox.IsKeyboardFocused)FocusWindowHost();
     }
     private void SearchFocused(object s,KeyboardFocusChangedEventArgs e)
     {

@@ -5,6 +5,7 @@
         Title="ONDA" Icon="Assets/RadioMixer.ico" Width="1240" Height="780" MinWidth="895" MinHeight="585" WindowStartupLocation="CenterScreen"
         FontFamily="{StaticResource Inter}" FontSize="14" Background="{StaticResource Base}" Foreground="{StaticResource Text}"
         UseLayoutRounding="True" SnapsToDevicePixels="True" WindowStyle="None" ResizeMode="CanResize"
+        Focusable="True" FocusVisualStyle="{x:Null}"
         TextOptions.TextRenderingMode="ClearType" TextOptions.TextFormattingMode="Ideal"
         StateChanged="WindowStateChanged" PreviewKeyDown="KeyPressed"
         Loaded="Startup" Closing="ClosingApp">

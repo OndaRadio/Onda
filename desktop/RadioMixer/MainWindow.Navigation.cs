@@ -154,7 +154,7 @@ public partial class MainWindow
             _restoringPage = visit;
             try
             {
-                if (SearchBox.IsKeyboardFocused) Keyboard.ClearFocus();
+                if (SearchBox.IsKeyboardFocused) FocusWindowHost();
                 if (visit.Page is Page.Search or Page.Playlist)
                 {
                     _clearing = true;
