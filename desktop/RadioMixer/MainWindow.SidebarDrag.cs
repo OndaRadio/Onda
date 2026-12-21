@@ -19,6 +19,7 @@ public partial class MainWindow
         public Border? Preview;
     }
 
+    private static readonly object SidebarDragPreviewTag=new();
     private SidebarDrag? _sidebarDrag;
     private readonly DispatcherTimer _sidebarEdgeScroll=new(DispatcherPriority.Input){Interval=TimeSpan.FromMilliseconds(35)};
 
@@ -26,14 +27,14 @@ public partial class MainWindow
     {
         PreviewMouseMove+=(_,e)=>
         {
-            if(_sidebarDrag is not {} drag)return;
+            if(_sidebarDrag is not {} drag || drag.Capturing)return;
             if(!_isolated && e.LeftButton!=MouseButtonState.Pressed){EndSidebarDrag();return;}
             MoveSidebarDrag(drag,Pointer(e,InputHints));
             if(drag.Preview!=null)e.Handled=true;
         };
         PreviewMouseLeftButtonUp+=(_,e)=>
         {
-            if(_sidebarDrag is not {} drag)return;
+            if(_sidebarDrag is not {} drag || drag.Capturing)return;
             bool wasActive=drag.Preview!=null;
             // Windows can coalesce the last movement into the release.
             var target=MoveSidebarDrag(drag,Pointer(e,InputHints));
@@ -48,7 +49,7 @@ public partial class MainWindow
         };
         PreviewMouseWheel+=(_,e)=>
         {
-            if(_sidebarDrag is not {} drag)return;
+            if(_sidebarDrag is not {} drag || drag.Capturing)return;
             if(drag.Preview==null){EndSidebarDrag();return;}
             e.Handled=true;
             ScrollSidebarDrag(drag,-e.Delta);
@@ -93,6 +94,7 @@ public partial class MainWindow
 
     private Mix? MoveSidebarDrag(SidebarDrag drag,Point point)
     {
+        if(drag.Capturing)return null;
         if(_shutting || _mini || Overlay.IsVisible || !RailScroll.IsVisible ||
            _railStyle!=(_profileRevision,_tidalRevision,_spotifyRevision,Loc.Code,_railCollapsed) ||
            drag.Index<0 || drag.Index>=_railItems.Count || PlaylistPinKey(_railItems[drag.Index])!=drag.Key ||
@@ -108,14 +110,6 @@ public partial class MainWindow
             var delta=point-drag.Start;
             if(Math.Abs(delta.X)<SystemParameters.MinimumHorizontalDragDistance &&
                Math.Abs(delta.Y)<SystemParameters.MinimumVerticalDragDistance)return null;
-            var title=Text((PlaylistLabel(drag.Playlist)??"").ReplaceLineEndings(" "),13,"Text",600).Spaced(9,0,5);
-            title.MaxWidth=215;
-            var content=H(CollectionArt(drag.Playlist,30),title);
-            if(drag.Pinned)Icon("pin",14,"Signal").Spaced(4,0,2).Put(content);
-            var preview=Card(content,6,"#FA222222",7);
-            preview.FlowDirection=Loc.Direction;
-            preview.BorderBrush=BrushFor("#484848");
-            preview.BorderThickness=new Thickness(1);
             if(!_isolated)
             {
                 drag.Capturing=true;
@@ -129,6 +123,16 @@ public partial class MainWindow
                     return null;
                 }
             }
+            if(drag.Preview!=null)return null;
+            var title=Text((PlaylistLabel(drag.Playlist)??"").ReplaceLineEndings(" "),13,"Text",600).Spaced(9,0,5);
+            title.MaxWidth=215;
+            var content=H(CollectionArt(drag.Playlist,30),title);
+            if(drag.Pinned)Icon("pin",14,"Signal").Spaced(4,0,2).Put(content);
+            var preview=Card(content,6,"#FA222222",7);
+            preview.Tag=SidebarDragPreviewTag;
+            preview.FlowDirection=Loc.Direction;
+            preview.BorderBrush=BrushFor("#484848");
+            preview.BorderThickness=new Thickness(1);
             drag.Preview=preview;
             InputHints.Children.Add(preview);
             preview.Measure(new Size(double.PositiveInfinity,double.PositiveInfinity));
@@ -181,8 +185,16 @@ public partial class MainWindow
         return _railItems[target];
     }
 
+    private void ClearSidebarDragPreviews()
+    {
+        for(int i=InputHints.Children.Count-1;i>=0;i--)
+            if(InputHints.Children[i] is FrameworkElement element && ReferenceEquals(element.Tag,SidebarDragPreviewTag))
+                InputHints.Children.RemoveAt(i);
+    }
+
     private void EndSidebarDrag()
     {
+        ClearSidebarDragPreviews();
         if(_sidebarDrag is not {} drag)return;
         _sidebarDrag=null;
         _sidebarEdgeScroll.Stop();
