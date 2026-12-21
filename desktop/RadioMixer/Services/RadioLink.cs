@@ -42,7 +42,8 @@ internal sealed record HostTrustFacts(
     string? PluginMappedNtPath,
     string? PluginExpectedNtPath,
     byte[]? PluginDiskSha256,
-    string? EmbeddedPluginSha256);
+    string? EmbeddedPluginSha256,
+    string? PluginExpectedImageNtPath = null);
 
 /// One request per line on the current Windows user's local pipe. Only a short-lived,
 /// playback-scoped grant is sent, and only to a host running the matching radio DLL
@@ -61,7 +62,10 @@ internal sealed class RadioLink : IDisposable
     private const uint MemMapped = 0x40000;
     private const uint MemPrivate = 0x20000;
     private const uint PageNoAccess = 0x01;
+    private const uint PageReadOnly = 0x02;
     private const uint PageGuard = 0x100;
+    private const uint SecImageNoExecute = 0x11000000;
+    private const uint FileMapRead = 0x0004;
     private const uint ExecProtectMask = 0x10u | 0x20u | 0x40u | 0x80u;
     private const uint ReadableOrExecProtectMask = ExecProtectMask | 0x02u | 0x04u | 0x08u;
     private const uint MinGuestImageSize = 0x04000000u;  // 64 MB
@@ -199,6 +203,28 @@ internal sealed class RadioLink : IDisposable
     private static extern uint GetFinalPathNameByHandleW(SafeFileHandle hFile, [Out] char[] lpszFilePath, uint cchFilePath, uint dwFlags);
 
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern IntPtr CreateFileMappingW(SafeFileHandle hFile, IntPtr lpAttributes, uint flProtect, uint dwMaximumSizeHigh, uint dwMaximumSizeLow, string? lpName);
+
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr MapViewOfFile(IntPtr hFileMappingObject, uint dwDesiredAccess, uint dwFileOffsetHigh, uint dwFileOffsetLow, nuint dwNumberOfBytesToMap);
+
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool UnmapViewOfFile(IntPtr lpBaseAddress);
+
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool ReadProcessMemory(SafeProcessHandle hProcess, IntPtr lpBaseAddress, [Out] byte[] lpBuffer, nuint nSize, out nuint lpNumberOfBytesRead);
@@ -235,6 +261,28 @@ internal sealed class RadioLink : IDisposable
         var buffer = new char[1024];
         uint n = GetFinalPathNameByHandleW(handle, buffer, (uint)buffer.Length, VolumeNameNt);
         return n > 0 && n < buffer.Length ? new string(buffer, 0, (int)n) : null;
+    }
+
+    internal static string? ExpectedImageSectionNtPath(SafeFileHandle fileHandle)
+    {
+        // After an NTFS file/directory rename (auto-update File.Replace, folder move, or Publish.ps1
+        // Directory.Move), the Windows kernel CONTROL_AREA->FilePointer->FileName can retain the
+        // pre-rename NT path until evicted. Mapping the verified local file with SEC_IMAGE_NO_EXECUTE
+        // (no code execution) queries the exact same kernel CONTROL_AREA for GetMappedFileNameW parity.
+        IntPtr hMap = CreateFileMappingW(fileHandle, IntPtr.Zero, PageReadOnly | SecImageNoExecute, 0, 0, null);
+        if (hMap == IntPtr.Zero) return null;
+        try
+        {
+            IntPtr view = MapViewOfFile(hMap, FileMapRead, 0, 0, 0);
+            if (view == IntPtr.Zero) return null;
+            try
+            {
+                using var self = new SafeProcessHandle(GetCurrentProcess(), ownsHandle: false);
+                return MappedNtPath(self, view);
+            }
+            finally { UnmapViewOfFile(view); }
+        }
+        finally { CloseHandle(hMap); }
     }
 
     private static string? TryFullPath(string? path)
@@ -671,8 +719,12 @@ internal sealed class RadioLink : IDisposable
             !string.Equals(TryFullPath(facts.PluginDiskPath), expectedDll, StringComparison.OrdinalIgnoreCase))
             return PluginTrust.Mismatch;
 
-        if (string.IsNullOrEmpty(facts.PluginMappedNtPath) || string.IsNullOrEmpty(facts.PluginExpectedNtPath) ||
-            !facts.PluginMappedNtPath.Equals(facts.PluginExpectedNtPath, StringComparison.OrdinalIgnoreCase))
+        if (string.IsNullOrEmpty(facts.PluginMappedNtPath) || string.IsNullOrEmpty(facts.PluginExpectedNtPath))
+            return PluginTrust.Mismatch;
+        bool ntPathMatches = facts.PluginMappedNtPath.Equals(facts.PluginExpectedNtPath, StringComparison.OrdinalIgnoreCase) ||
+            (!string.IsNullOrEmpty(facts.PluginExpectedImageNtPath) &&
+             facts.PluginMappedNtPath.Equals(facts.PluginExpectedImageNtPath, StringComparison.OrdinalIgnoreCase));
+        if (!ntPathMatches)
             return PluginTrust.Mismatch;
 
         if (facts.PluginDiskSha256 is not { Length: 32 })
@@ -777,16 +829,22 @@ internal sealed class RadioLink : IDisposable
             bool dllReparse = HasReparsePointInPath(dll);
 
             string? expectedNt = null;
+            string? expectedImageNt = null;
             byte[]? expectedHash = null;
             string? mappedNt = pluginBase != IntPtr.Zero ? MappedNtPath(hProc, pluginBase) : null;
 
             if (!rootReparse && !dllReparse && File.Exists(dll))
             {
-                using var expected = new FileStream(dll, FileMode.Open, FileAccess.Read, FileShare.Read);
+                using var expected = new FileStream(dll, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
                 if (expected.Length > 0)
                 {
                     expectedNt = FinalNtPath(expected.SafeFileHandle);
                     expectedHash = SHA256.HashData(expected);
+                    if (!string.IsNullOrEmpty(mappedNt) && !string.IsNullOrEmpty(expectedNt) &&
+                        !mappedNt.Equals(expectedNt, StringComparison.OrdinalIgnoreCase))
+                    {
+                        expectedImageNt = ExpectedImageSectionNtPath(expected.SafeFileHandle);
+                    }
                 }
             }
 
@@ -806,7 +864,8 @@ internal sealed class RadioLink : IDisposable
                 PluginMappedNtPath: mappedNt,
                 PluginExpectedNtPath: expectedNt,
                 PluginDiskSha256: expectedHash,
-                EmbeddedPluginSha256: ExpectedPluginSha256);
+                EmbeddedPluginSha256: ExpectedPluginSha256,
+                PluginExpectedImageNtPath: expectedImageNt);
 
             return EvaluateHostPolicy(facts);
         }
