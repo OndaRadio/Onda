@@ -7,7 +7,12 @@ using Microsoft.Win32;
 
 namespace RadioMixer.Services;
 
-internal sealed record StationSource(string PlaylistId,string Profile,string TidalProfile,bool IsPublic,bool CustomTitle=false);
+internal sealed record StationSource(string PlaylistId,string Profile,string TidalProfile,bool IsPublic,bool CustomTitle=false)
+{
+    // Reconcile against ONDA after restoring a local TIDAL cache. Don't store
+    // market restrictions, track names or a copy of the import report.
+    public bool CheckPlaybackCatalog {get;init;}
+}
 internal sealed record SpotifyStationSource(string PlaylistId,string Profile,string SpotifyProfile,bool IsPublic,bool CustomTitle=false);
 internal sealed record DetectedPortal(string Name,string ExePath,string Folder,string ModsDir,bool LoaderInstalled,bool IsRunning);
 

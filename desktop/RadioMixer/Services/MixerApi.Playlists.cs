@@ -23,7 +23,8 @@ internal sealed partial class MixerApi
 
     // Public links are identifiers, never request destinations. The catalog returns
     // metadata alongside the items, including videos that count towards offset.
-    internal async Task<Mix> PublicPlaylist(string id,CancellationToken ct,bool metadataOnly=false)
+    internal async Task<Mix> PublicPlaylist(string id,CancellationToken ct,bool metadataOnly=false,
+        List<Track>? occurrences=null)
     {
         if(!CanSearchCatalog || Personal || !Guid.TryParseExact(id,"D",out var uuid) || uuid==Guid.Empty)
             throw new HumanError(Loc.T("UnrecognizedTidalPlaylist"));
@@ -57,6 +58,7 @@ internal sealed partial class MixerApi
                    row.Get("item").Str("type").Equals("VIDEO",StringComparison.OrdinalIgnoreCase))continue;
                 if(Track.Parse(row) is not {} track)
                     throw new HumanError(Loc.T("PlaylistCheckIncompleteTryAgain"));
+                occurrences?.Add(track);
                 if(seen.Add(track.Id))tracks.Add(track);
             }
             offset+=rows.GetArrayLength();

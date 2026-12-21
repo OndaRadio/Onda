@@ -49,6 +49,28 @@
                          Width="{Binding ViewportWidth, RelativeSource={RelativeSource AncestorType=ScrollViewer}, Mode=OneWay}"/>
         </DataTemplate>
         <DataTemplate x:Key="SearchResultTemplate"><ui:SearchResultRow/></DataTemplate>
+        <DataTemplate x:Key="SkippedSongTemplate">
+            <Grid Height="52" Margin="0,0,8,0" ToolTip="{Binding Description}" AutomationProperties.Name="{Binding Description}">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="38"/>
+                    <ColumnDefinition Width="36"/>
+                    <ColumnDefinition/>
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="{Binding Number}" FontSize="11.5" Foreground="{StaticResource Muted}"
+                           VerticalAlignment="Center" Typography.NumeralAlignment="Tabular"/>
+                <ui:AlbumArt Grid.Column="1" Cover="{Binding Cover}" Width="36" Height="36" Radius="3"/>
+                <Grid Grid.Column="2" Margin="11,0,0,0" VerticalAlignment="Center">
+                    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                    <TextBlock Text="{Binding Title}" FontWeight="SemiBold" FontSize="13.5" TextTrimming="CharacterEllipsis"/>
+                    <Grid Grid.Row="1" Margin="0,3,0,0">
+                        <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <TextBlock Text="{Binding Artist}" FontSize="12" Foreground="{StaticResource Muted}" TextTrimming="CharacterEllipsis"/>
+                        <TextBlock Grid.Column="1" Text="{Binding Reference}" Margin="6,0,0,0" FontSize="12"
+                                   Foreground="{StaticResource Muted}" TextTrimming="CharacterEllipsis"/>
+                    </Grid>
+                </Grid>
+            </Grid>
+        </DataTemplate>
         <DataTemplate x:Key="RecommendationTemplate"><ui:RecommendationRow Margin="10,0"/></DataTemplate>
         <ItemsPanelTemplate x:Key="RecommendationColumns"><UniformGrid Columns="2"/></ItemsPanelTemplate>
         <ItemsPanelTemplate x:Key="RecommendationSingle"><StackPanel/></ItemsPanelTemplate>

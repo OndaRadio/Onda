@@ -13,6 +13,8 @@ internal sealed record Playlist(string Id, string Name, string Cover, int Number
     public string Title => Name;
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public bool? Owned { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool PublicPlaylist { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Revision { get; init; }
 }
@@ -117,6 +119,8 @@ internal sealed partial class Catalog(PersonalAccount account, HttpClient http) 
         {
             Owned = owner == null ? null : item.Text("type") != "EDITORIAL" &&
                 (creator > 0 ? creator == owner : ownCollection),
+            PublicPlaylist = item.Get("publicPlaylist").ValueKind == JsonValueKind.True ||
+                item.Get("public").ValueKind == JsonValueKind.True || item.Text("type") == "EDITORIAL",
             Revision = revision.Length > 0 ? revision : null
         };
     }

@@ -711,7 +711,7 @@ public partial class MainWindow
         if(_isolated && !linkedToRadio)return;
         if(linkedToRadio && _tidalHydratedIds.Contains(current.Id))
         {
-            var songs=RadioSongs(current.Tracks);
+            var songs=TidalRadioSongs(current.Tracks);
             bool drifted=FindAllMirroredMixerPlaylistIds(current.Id).Any(sid=>OnWheel(sid) && !IsStationDataAligned(sid,songs));
             if(drifted || (_library.Count==0 && HasStoredTidalBinding(current.Id)))
                 Run(()=>AutoSyncMirroredStationAsync(current.Id,current.Title,[..current.Tracks]),true);
@@ -1331,7 +1331,7 @@ public partial class MainWindow
                     else Run(()=>HydrateSinglePlaylistFullAsync(tidal,rev,probeTarget,true,Life),true);
                 }
                 else if(GameIntegrationEnabled && !tidal.UsesV2 && _tidalHydratedIds.Contains(probeTarget.Id) &&
-                    FindAllMirroredMixerPlaylistIds(probeTarget.Id).Any(sid=>OnWheel(sid) && !IsStationDataAligned(sid,RadioSongs(probeTarget.Tracks))))
+                    FindAllMirroredMixerPlaylistIds(probeTarget.Id).Any(sid=>OnWheel(sid) && !IsStationDataAligned(sid,TidalRadioSongs(probeTarget.Tracks))))
                 {
                     Run(()=>AutoSyncMirroredStationAsync(probeTarget.Id,probeTarget.Title,[..probeTarget.Tracks]),true);
                 }

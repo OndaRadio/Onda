@@ -17,6 +17,9 @@ internal sealed class PageBackoff(int wait,HttpStatusCode status) : HttpRequestE
 internal sealed partial class MixerApi : IDisposable
 {
     internal const int MaxPlaylistWriteBatch = 100;
+    internal const int MaxMatchCacheLookupBatch = 400;
+    internal const int MaxMatchCacheStoreBatch = 200;
+    internal readonly record struct SharedMatchCacheEntry(string Key, Track Track);
     private static readonly JsonSerializerOptions RequestJson = new(JsonSerializerDefaults.Web);
     internal Func<TimeSpan, CancellationToken, Task>? BatchRetryDelay { get; set; }
     private readonly HttpClient _http;
@@ -360,7 +363,7 @@ internal sealed partial class MixerApi : IDisposable
                     || path.StartsWith("/playlist/",StringComparison.Ordinal) || path.StartsWith("/album/",StringComparison.Ordinal)))
                 throw new PageBackoff((int)Math.Clamp(Math.Ceiling(retryDelay.TotalSeconds),1,86400),response.StatusCode);
             if(!Personal && response.StatusCode==HttpStatusCode.TooManyRequests
-                && path.StartsWith("/radio/playlists",StringComparison.Ordinal))
+                && (path.StartsWith("/radio/playlists",StringComparison.Ordinal) || path.StartsWith("/info/",StringComparison.Ordinal)))
             {
                 int waitSec=2;
                 if(response.Headers.RetryAfter?.Delta is {} delta)
@@ -1004,10 +1007,12 @@ internal sealed partial class MixerApi : IDisposable
         var fav=new Mix("favorites",Mix.FavoritesMirrorTitle,"",0,[],ListKind.Favorites);
         return await ReadListDetailed(fav,ct,null,UsesV2?20:100,forceRefresh:forceRefresh).ConfigureAwait(false);
     }
-    public Task<(Mix Mix,bool Complete)> ReadListWindow(Mix list,int maxTracks,CancellationToken ct,bool forceRefresh=false) =>
-        ReadListDetailed(list,ct,null,Math.Clamp(maxTracks,1,50000),forceRefresh:forceRefresh);
+    public Task<(Mix Mix,bool Complete)> ReadListWindow(Mix list,int maxTracks,CancellationToken ct,bool forceRefresh=false,
+        List<Track>? occurrences=null) =>
+        ReadListDetailed(list,ct,null,Math.Clamp(maxTracks,1,50000),forceRefresh:forceRefresh,occurrences:occurrences);
     private async Task<(Mix Mix,bool Complete)> ReadListDetailed(Mix list,CancellationToken ct, IProgress<int>? progress,int budget,Action<IReadOnlyList<Track>,int>? pageReady=null,
-        int resumeAt=0,Action<int>? checkpoint=null,Action<int>? waiting=null,bool forceRefresh=false)
+        int resumeAt=0,Action<int>? checkpoint=null,Action<int>? waiting=null,bool forceRefresh=false,
+        List<Track>? occurrences=null)
     {
         if(list.Kind==ListKind.Mixer) return (await MixerList(list.Id,ct).ConfigureAwait(false), true);
         if(resumeAt<0 || resumeAt>budget || resumeAt>0 && (!Personal || list.Tracks.Count>resumeAt))
@@ -1045,6 +1050,9 @@ internal sealed partial class MixerApi : IDisposable
             if(Personal && !UsesV2 && (items.ValueKind!=JsonValueKind.Array || result.Num("offset",offset)!=offset))
                 throw new HumanError(Loc.T("PlaylistCheckIncompleteTryAgain"));
             var page=Track.Read(items);
+            // Only a user-initiated radio import needs the original order
+            // before the library folds repeated IDs, including across pages.
+            occurrences?.AddRange(page);
             int before=tracks.Count;
             foreach(var item in page) if(UsesV2 || seen.Add(item.Id)) tracks.Add(item);
             int reported=result.Num("totalNumberOfItems",result.Num("numberOfTracks",result.Get("playlist").Num("numberOfTracks",total)));
@@ -1148,6 +1156,186 @@ internal sealed partial class MixerApi : IDisposable
         var job=x.Str("jobId",x.Str("id",jobId??""));
         if(string.IsNullOrEmpty(job)) throw new HumanError(Loc.T("ServerImportFailed"));
         return new JobProgress(job,x.Str("status"),x.Str("playlistId"),x.Num("processed"),x.Num("matched"),x.Num("total"),x.Num("failed"));
+    }
+
+    internal bool CanUseSharedMatchCache => SignedIn && !Personal && CanSearchCatalog && Origin.Length > 0;
+
+    internal static bool IsValidSharedMatchCacheKey(string? key)
+    {
+        if (string.IsNullOrWhiteSpace(key) || key.Length > 160) return false;
+        if (key.StartsWith("sp:uri:", StringComparison.Ordinal))
+        {
+            string rawUri = key["sp:uri:".Length..];
+            string id = Format.ParseSpotifyTrackId(rawUri);
+            return id.Length == 22 && string.Equals(rawUri, "spotify:track:" + id, StringComparison.Ordinal);
+        }
+        if (key.StartsWith("sp:isrc:", StringComparison.Ordinal))
+        {
+            string rawIsrc = key["sp:isrc:".Length..];
+            string norm = Format.NormalizeIsrc(rawIsrc);
+            return norm.Length > 0 && string.Equals(rawIsrc, norm, StringComparison.Ordinal);
+        }
+        return false;
+    }
+
+    private static object BuildMatchCacheTrackPayload(Track track)
+    {
+        var credits = track.Artists()
+            .Where(a => !string.IsNullOrWhiteSpace(a.Name))
+            .Take(6)
+            .Select(a => new { id = Math.Max(0L, a.Id), name = Format.SafeTitle(a.Name, 80) })
+            .ToArray();
+        string artistDisplay = Format.SafeTitle(track.Artist, 200);
+        if (artistDisplay.Length == 0 && credits.Length > 0)
+            artistDisplay = Format.SafeTitle(string.Join(", ", credits.Select(c => c.name)), 200);
+        string title = Format.SafeTitle(track.Title, 200);
+        string albumTitle = Format.SafeTitle(track.Album, 200);
+        string cover = Format.AlbumSlug(track.Cover);
+        string quality = Format.SafeTitle(track.Quality, 32);
+        string isrc = Format.NormalizeIsrc(track.Isrc);
+        long albumId = Math.Max(0L, track.AlbumId);
+        int duration = Math.Clamp(track.Seconds, 0, 86400);
+
+        object payload = new
+        {
+            id = track.Id,
+            title,
+            artist = artistDisplay,
+            artists = credits,
+            albumId,
+            albumTitle,
+            cover,
+            duration,
+            audioQuality = quality,
+            isrc,
+            @explicit = track.Explicit
+        };
+
+        if (JsonSerializer.SerializeToUtf8Bytes(payload, RequestJson).Length <= 1900)
+            return payload;
+
+        return new
+        {
+            id = track.Id,
+            title = Format.SafeTitle(title, 100),
+            artist = Format.SafeTitle(artistDisplay, 100),
+            artists = Array.Empty<object>(),
+            albumId,
+            albumTitle = Format.SafeTitle(albumTitle, 100),
+            cover,
+            duration,
+            audioQuality = quality,
+            isrc,
+            @explicit = track.Explicit
+        };
+    }
+
+    public async Task<Dictionary<string, Track>> LookupSharedMatchCacheAsync(IReadOnlyList<string> keys, CancellationToken ct = default)
+    {
+        var (matches, _) = await LookupSharedMatchCacheDetailedAsync(keys, ct).ConfigureAwait(false);
+        return matches;
+    }
+
+    internal async Task<(Dictionary<string, Track> Matches, bool Failed)> LookupSharedMatchCacheDetailedAsync(
+        IReadOnlyList<string> keys, CancellationToken ct = default)
+    {
+        var matches = new Dictionary<string, Track>(StringComparer.Ordinal);
+        if (!CanUseSharedMatchCache || keys == null || keys.Count == 0)
+            return (matches, false);
+
+        var cleaned = new List<string>(keys.Count);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 0; i < keys.Count; i++)
+        {
+            string k = keys[i];
+            if (IsValidSharedMatchCacheKey(k) && seen.Add(k))
+                cleaned.Add(k);
+        }
+        if (cleaned.Count == 0)
+            return (matches, false);
+
+        for (int offset = 0; offset < cleaned.Count; offset += MaxMatchCacheLookupBatch)
+        {
+            ct.ThrowIfCancellationRequested();
+            int take = Math.Min(MaxMatchCacheLookupBatch, cleaned.Count - offset);
+            var batch = new string[take];
+            for (int i = 0; i < take; i++)
+                batch[i] = cleaned[offset + i];
+
+            using var stepCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            stepCts.CancelAfter(TimeSpan.FromSeconds(10));
+            try
+            {
+                var doc = await Call("/radio/match-cache/lookup", stepCts.Token, HttpMethod.Post, new { keys = batch }).ConfigureAwait(false);
+                var matchesEl = doc.Get("matches").Or(doc.Get("data").Get("matches"));
+                if (matchesEl.ValueKind != JsonValueKind.Object) continue;
+                foreach (var prop in matchesEl.EnumerateObject())
+                {
+                    if (prop.Value.ValueKind != JsonValueKind.Object) continue;
+                    if (Track.Parse(prop.Value) is { Id: > 0, Unavailable: false, SpatialOnly: false } parsed)
+                        matches[prop.Name] = parsed;
+                }
+            }
+            catch (ClientVersionRevokedException) { throw; }
+            catch (Exception ex) when (!ct.IsCancellationRequested &&
+                                       ex is HttpRequestException or JsonException or IOException or HumanError or OperationCanceledException)
+            {
+                return (matches, true);
+            }
+        }
+
+        return (matches, false);
+    }
+
+    public async Task<int> StoreSharedMatchCacheAsync(IReadOnlyList<SharedMatchCacheEntry> entries, CancellationToken ct = default)
+    {
+        if (!CanUseSharedMatchCache || entries == null || entries.Count == 0 || ct.IsCancellationRequested)
+            return 0;
+
+        var valid = new List<SharedMatchCacheEntry>(entries.Count);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 0; i < entries.Count; i++)
+        {
+            var e = entries[i];
+            if (e.Track is { Id: > 0, Unavailable: false, SpatialOnly: false } &&
+                !string.IsNullOrWhiteSpace(e.Track.Title) &&
+                IsValidSharedMatchCacheKey(e.Key) &&
+                seen.Add(e.Key))
+            {
+                valid.Add(e);
+            }
+        }
+        if (valid.Count == 0)
+            return 0;
+
+        int stored = 0;
+        using var budgetCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        budgetCts.CancelAfter(TimeSpan.FromSeconds(8));
+
+        for (int offset = 0; offset < valid.Count; offset += MaxMatchCacheStoreBatch)
+        {
+            if (budgetCts.IsCancellationRequested) break;
+            int take = Math.Min(MaxMatchCacheStoreBatch, valid.Count - offset);
+            var batch = new object[take];
+            for (int i = 0; i < take; i++)
+            {
+                var item = valid[offset + i];
+                batch[i] = new { key = item.Key, track = BuildMatchCacheTrackPayload(item.Track) };
+            }
+
+            try
+            {
+                var doc = await Call("/radio/match-cache/store", budgetCts.Token, HttpMethod.Post, new { entries = batch }).ConfigureAwait(false);
+                stored += Math.Max(0, doc.Num("stored", doc.Get("data").Num("stored", 0)));
+            }
+            catch (ClientVersionRevokedException) { throw; }
+            catch (Exception ex) when (ex is HttpRequestException or JsonException or IOException or HumanError or OperationCanceledException)
+            {
+                break;
+            }
+        }
+
+        return stored;
     }
 
     public async Task<(long[] Ids,string NextCursor,bool Done,int Total)> TidalFavoriteIdsPage(string? cursor,int pages,CancellationToken ct,bool forceRefresh=false)

@@ -1,5 +1,11 @@
 {
   "it-IT": {
+    "ImportSkippedSongs": "Brani esclusi",
+    "ImportKept": "{0} su {1} importati",
+    "ImportUnavailable": "Non disponibili su ONDA",
+    "ImportDuplicates": "Duplicati",
+    "ImportDuplicateOf": "Già al n. {0}",
+    "ImportAlreadyPresent": "Già presente",
     "ChooseUsageMode": "Come vuoi usare ONDA?",
     "MusicOnlyMode": "Solo musica",
     "MusicAndGameMode": "Musica e gioco (Tequila, Vodka, LARP…)",
@@ -1066,6 +1072,12 @@
     "HandedOffToGame": "Passato al gioco su {0}."
   },
   "en-US": {
+    "ImportSkippedSongs": "Skipped tracks",
+    "ImportKept": "{0} of {1} imported",
+    "ImportUnavailable": "Unavailable on ONDA",
+    "ImportDuplicates": "Duplicates",
+    "ImportDuplicateOf": "Same as #{0}",
+    "ImportAlreadyPresent": "Already added",
     "ChooseUsageMode": "How do you want to use ONDA?",
     "MusicOnlyMode": "Music only",
     "MusicAndGameMode": "Music and game (Tequila, Vodka, LARP…)",
@@ -2132,6 +2144,12 @@
     "HandedOffToGame": "Continued in game on {0}."
   },
   "fr-FR": {
+    "ImportSkippedSongs": "Titres ignorés",
+    "ImportKept": "{0} sur {1} importés",
+    "ImportUnavailable": "Indisponibles sur ONDA",
+    "ImportDuplicates": "Doublons",
+    "ImportDuplicateOf": "Déjà au nº {0}",
+    "ImportAlreadyPresent": "Déjà présent",
     "ChooseUsageMode": "Comment souhaitez-vous utiliser ONDA ?",
     "MusicOnlyMode": "Musique uniquement",
     "MusicAndGameMode": "Musique et jeu (Tequila, Vodka, LARP…)",
@@ -3198,6 +3216,12 @@
     "HandedOffToGame": "Repris en jeu sur {0}."
   },
   "de-DE": {
+    "ImportSkippedSongs": "Übersprungene Titel",
+    "ImportKept": "{0} von {1} importiert",
+    "ImportUnavailable": "Auf ONDA nicht verfügbar",
+    "ImportDuplicates": "Duplikate",
+    "ImportDuplicateOf": "Wie Nr. {0}",
+    "ImportAlreadyPresent": "Bereits enthalten",
     "ChooseUsageMode": "Wie möchtest du ONDA nutzen?",
     "MusicOnlyMode": "Nur Musik",
     "MusicAndGameMode": "Musik und Spiel (Tequila, Vodka, LARP…)",
@@ -4264,6 +4288,12 @@
     "HandedOffToGame": "Im Spiel auf {0} fortgesetzt."
   },
   "es-ES": {
+    "ImportSkippedSongs": "Canciones omitidas",
+    "ImportKept": "{0} de {1} importadas",
+    "ImportUnavailable": "No disponibles en ONDA",
+    "ImportDuplicates": "Duplicadas",
+    "ImportDuplicateOf": "Igual que la n.º {0}",
+    "ImportAlreadyPresent": "Ya añadida",
     "ChooseUsageMode": "¿Cómo quieres usar ONDA?",
     "MusicOnlyMode": "Solo música",
     "MusicAndGameMode": "Música y juego (Tequila, Vodka, LARP…)",
@@ -5330,6 +5360,12 @@
     "HandedOffToGame": "Continuado en el juego en {0}."
   },
   "pt-BR": {
+    "ImportSkippedSongs": "Músicas ignoradas",
+    "ImportKept": "{0} de {1} importadas",
+    "ImportUnavailable": "Indisponíveis no ONDA",
+    "ImportDuplicates": "Duplicadas",
+    "ImportDuplicateOf": "Igual à nº {0}",
+    "ImportAlreadyPresent": "Já adicionada",
     "ChooseUsageMode": "Como você quer usar a ONDA?",
     "MusicOnlyMode": "Só música",
     "MusicAndGameMode": "Música e jogo (Tequila, Vodka, LARP…)",
@@ -6396,6 +6432,12 @@
     "HandedOffToGame": "Continuado no jogo em {0}."
   },
   "es-AR": {
+    "ImportSkippedSongs": "Canciones omitidas",
+    "ImportKept": "{0} de {1} importadas",
+    "ImportUnavailable": "No disponibles en ONDA",
+    "ImportDuplicates": "Duplicadas",
+    "ImportDuplicateOf": "Igual que la n.º {0}",
+    "ImportAlreadyPresent": "Ya agregada",
     "ChooseUsageMode": "¿Cómo querés usar ONDA?",
     "MusicOnlyMode": "Solo música",
     "MusicAndGameMode": "Música y juego (Tequila, Vodka, LARP…)",
@@ -7462,6 +7504,12 @@
     "HandedOffToGame": "Continuado en el juego en {0}."
   },
   "ru-RU": {
+    "ImportSkippedSongs": "Пропущенные треки",
+    "ImportKept": "Импортировано {0} из {1}",
+    "ImportUnavailable": "Недоступны в ONDA",
+    "ImportDuplicates": "Дубликаты",
+    "ImportDuplicateOf": "Как № {0}",
+    "ImportAlreadyPresent": "Уже добавлен",
     "ChooseUsageMode": "Как вы хотите использовать ONDA?",
     "MusicOnlyMode": "Только музыка",
     "MusicAndGameMode": "Музыка и игра (Tequila, Vodka, LARP…)",
@@ -8528,6 +8576,12 @@
     "HandedOffToGame": "Продолжено в игре на {0}."
   },
   "zh-CN": {
+    "ImportSkippedSongs": "已跳过的歌曲",
+    "ImportKept": "已导入 {0} 首，共 {1} 首",
+    "ImportUnavailable": "ONDA 暂不可用",
+    "ImportDuplicates": "重复歌曲",
+    "ImportDuplicateOf": "同第 {0} 首",
+    "ImportAlreadyPresent": "已添加",
     "ChooseUsageMode": "你想如何使用 ONDA？",
     "MusicOnlyMode": "仅音乐",
     "MusicAndGameMode": "音乐与游戏（Tequila、Vodka、LARP…）",
@@ -9594,6 +9648,12 @@
     "HandedOffToGame": "已在游戏中通过 {0} 继续播放。"
   },
   "ko-KR": {
+    "ImportSkippedSongs": "건너뛴 곡",
+    "ImportKept": "{0}/{1}곡 가져옴",
+    "ImportUnavailable": "ONDA에서 재생할 수 없는 곡",
+    "ImportDuplicates": "중복된 곡",
+    "ImportDuplicateOf": "{0}번과 동일",
+    "ImportAlreadyPresent": "이미 추가됨",
     "ChooseUsageMode": "ONDA를 어떻게 사용하시겠어요?",
     "MusicOnlyMode": "음악만",
     "MusicAndGameMode": "음악과 게임 (Tequila, Vodka, LARP…)",
@@ -10660,6 +10720,12 @@
     "HandedOffToGame": "게임에서 {0}로 이어서 재생합니다."
   },
   "ja-JP": {
+    "ImportSkippedSongs": "スキップした曲",
+    "ImportKept": "{1} 曲中 {0} 曲をインポート",
+    "ImportUnavailable": "ONDA で再生できない曲",
+    "ImportDuplicates": "重複した曲",
+    "ImportDuplicateOf": "{0} 曲目と同じ",
+    "ImportAlreadyPresent": "追加済み",
     "ChooseUsageMode": "ONDA をどのように使いますか？",
     "MusicOnlyMode": "音楽のみ",
     "MusicAndGameMode": "音楽とゲーム（Tequila、Vodka、LARP…）",
@@ -11726,6 +11792,12 @@
     "HandedOffToGame": "ゲーム内の {0} に引き継ぎました。"
   },
   "tr-TR": {
+    "ImportSkippedSongs": "Atlanan parçalar",
+    "ImportKept": "{0} / {1} parça içe aktarıldı",
+    "ImportUnavailable": "ONDA’da kullanılamıyor",
+    "ImportDuplicates": "Yinelenenler",
+    "ImportDuplicateOf": "{0}. parçayla aynı",
+    "ImportAlreadyPresent": "Zaten ekli",
     "ChooseUsageMode": "ONDA'yı nasıl kullanmak istersin?",
     "MusicOnlyMode": "Yalnızca müzik",
     "MusicAndGameMode": "Müzik ve oyun (Tequila, Vodka, LARP…)",
@@ -12792,6 +12864,12 @@
     "HandedOffToGame": "Oyunda {0} üzerinde devam ediyor."
   },
   "he-IL": {
+    "ImportSkippedSongs": "שירים שדולגו",
+    "ImportKept": "יובאו {0} מתוך {1}",
+    "ImportUnavailable": "לא זמינים ב־ONDA",
+    "ImportDuplicates": "כפילויות",
+    "ImportDuplicateOf": "זהה לשיר מס׳ {0}",
+    "ImportAlreadyPresent": "כבר נוסף",
     "ChooseUsageMode": "איך ברצונך להשתמש ב־ONDA?",
     "MusicOnlyMode": "מוזיקה בלבד",
     "MusicAndGameMode": "מוזיקה ומשחק (Tequila, Vodka, LARP…)",

@@ -590,7 +590,22 @@ internal sealed class SpotifyMatcher
             }
         }
 
+        // Pass 1.5: shared server SQLite match-cache batch lookup (skipped in Personal/offline mode).
+        // Client-side anti-poisoning validation verifies every cached hit against SpotifyTrackInfo before accepting.
+        if (workGroups.Count > 0 && api.CanUseSharedMatchCache)
+        {
+            workGroups = await ResolveSharedMatchCacheGroupsAsync(
+                workGroups, tracks, results, api,
+                (hit) =>
+                {
+                    int doneHit = Interlocked.Increment(ref completed);
+                    onProgress?.Invoke(doneHit, tracks.Count, hit);
+                },
+                ct).ConfigureAwait(false);
+        }
+
         // Pass 2: bounded 4-worker loop with immediate cancellation on fatal auth failure.
+        var newlyMatched = new ConcurrentQueue<(SpotifyTrackInfo Rep, Track Resolved)>();
         if (workGroups.Count > 0)
         {
             int cursor = -1;
@@ -614,6 +629,8 @@ internal sealed class SpotifyMatcher
                         {
                             var (resolved, transient) = await ResolveToTidalDetailedInternalAsync(rep, api, bulkPaced, workCt).ConfigureAwait(false);
                             if (transient) Interlocked.Add(ref transientErrors, indices.Count);
+                            if (resolved is { Id: > 0, Unavailable: false, SpatialOnly: false })
+                                newlyMatched.Enqueue((rep, resolved));
                             foreach (int idx in indices)
                             {
                                 Track? stamped = resolved != null ? StampTidalTrack(resolved, tracks[idx]) : null;
@@ -649,7 +666,207 @@ internal sealed class SpotifyMatcher
             if (fatalAuth != null) throw fatalAuth;
         }
 
+        // Pass 3: best-effort positive-only write-back of newly matched tracks to the shared server cache.
+        if (api.CanUseSharedMatchCache && !newlyMatched.IsEmpty && !ct.IsCancellationRequested)
+        {
+            await StoreNewlyMatchedTracksAsync(newlyMatched, api, ct).ConfigureAwait(false);
+        }
+
         return ([.. results], Volatile.Read(ref transientErrors));
+    }
+
+    internal static string BuildSharedUriKey(string? spotifyUri)
+    {
+        string id = Format.ParseSpotifyTrackId(spotifyUri);
+        return id.Length == 22 ? "sp:uri:spotify:track:" + id : "";
+    }
+
+    internal static string BuildSharedIsrcKey(string? isrc)
+    {
+        string norm = Format.NormalizeIsrc(isrc);
+        return norm.Length > 0 ? "sp:isrc:" + norm : "";
+    }
+
+    internal static bool IsValidSharedCacheHit(SpotifyTrackInfo sp, Track? candidate)
+    {
+        if (sp == null || candidate is not { Id: > 0, Unavailable: false, SpatialOnly: false })
+            return false;
+        if (string.IsNullOrWhiteSpace(candidate.Title))
+            return false;
+
+        string spIsrc = Format.NormalizeIsrc(sp.Isrc);
+        string candIsrc = Format.NormalizeIsrc(candidate.Isrc);
+        if (spIsrc.Length > 0 && candIsrc.Length > 0 &&
+            string.Equals(spIsrc, candIsrc, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (string.IsNullOrWhiteSpace(sp.Title))
+            return false;
+
+        var srcTags = ExtractVersionTags(sp.Title);
+        bool srcSuspiciousArtist = SuspiciousArtistRegex.IsMatch(sp.Artist);
+        string srcTitle = NormalizeCoreTitle(sp.Title);
+        var srcArtists = SplitNormalizedArtists(sp.Artist, sp.Artists);
+        return TryScoreCandidate(
+            srcTitle, srcArtists, srcTags, srcSuspiciousArtist, sp.Seconds,
+            candidate.Title, candidate.Artist, null, candidate.Seconds,
+            out _);
+    }
+
+    private async Task<List<(SpotifyTrackInfo Rep, List<int> Indices)>> ResolveSharedMatchCacheGroupsAsync(
+        List<(SpotifyTrackInfo Rep, List<int> Indices)> workGroups,
+        IReadOnlyList<SpotifyTrackInfo> allTracks,
+        Track?[] results,
+        MixerApi api,
+        Action<Track> onHit,
+        CancellationToken ct)
+    {
+        var uriKeyList = new List<string>(workGroups.Count);
+        var uriSeen = new HashSet<string>(StringComparer.Ordinal);
+        var isrcKeyList = new List<string>(workGroups.Count);
+        var isrcSeen = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var (rep, _) in workGroups)
+        {
+            string uKey = BuildSharedUriKey(rep.Uri);
+            if (uKey.Length > 0 && uriSeen.Add(uKey)) uriKeyList.Add(uKey);
+            string iKey = BuildSharedIsrcKey(rep.Isrc);
+            if (iKey.Length > 0 && isrcSeen.Add(iKey)) isrcKeyList.Add(iKey);
+        }
+
+        if (uriKeyList.Count == 0 && isrcKeyList.Count == 0)
+            return workGroups;
+
+        void AcceptGroup(SpotifyTrackInfo rep, List<int> indices, Track candidate)
+        {
+            Track stampedRep = StampTidalTrack(candidate, rep);
+            RecordBidirectionalMatch(rep, stampedRep);
+            foreach (int idx in indices)
+            {
+                Track stamped = StampTidalTrack(candidate, allTracks[idx]);
+                results[idx] = stamped;
+                onHit(stamped);
+            }
+        }
+
+        // Small batches (<= 400 total keys): query URI + ISRC keys together in 1 HTTP call.
+        if (uriKeyList.Count + isrcKeyList.Count <= MixerApi.MaxMatchCacheLookupBatch)
+        {
+            var combinedKeys = new List<string>(uriKeyList.Count + isrcKeyList.Count);
+            combinedKeys.AddRange(uriKeyList);
+            combinedKeys.AddRange(isrcKeyList);
+            var (matches, _) = await api.LookupSharedMatchCacheDetailedAsync(combinedKeys, ct).ConfigureAwait(false);
+            if (matches.Count == 0) return workGroups;
+
+            var remaining = new List<(SpotifyTrackInfo Rep, List<int> Indices)>();
+            foreach (var group in workGroups)
+            {
+                string uKey = BuildSharedUriKey(group.Rep.Uri);
+                if (uKey.Length > 0 && matches.TryGetValue(uKey, out var uriCand) && IsValidSharedCacheHit(group.Rep, uriCand))
+                {
+                    AcceptGroup(group.Rep, group.Indices, uriCand);
+                    continue;
+                }
+                string iKey = BuildSharedIsrcKey(group.Rep.Isrc);
+                if (iKey.Length > 0 && matches.TryGetValue(iKey, out var isrcCand) && IsValidSharedCacheHit(group.Rep, isrcCand))
+                {
+                    AcceptGroup(group.Rep, group.Indices, isrcCand);
+                    continue;
+                }
+                remaining.Add(group);
+            }
+            return remaining;
+        }
+
+        // Large batches (> 400 total keys): query sp:uri: keys first (<=2 HTTP calls for 500..800 tracks),
+        // then query sp:isrc: keys ONLY for tracks that missed or failed URI validation.
+        bool stage1Failed = false;
+        var afterUri = workGroups;
+        if (uriKeyList.Count > 0)
+        {
+            var (uriMatches, failed) = await api.LookupSharedMatchCacheDetailedAsync(uriKeyList, ct).ConfigureAwait(false);
+            stage1Failed = failed;
+            if (uriMatches.Count > 0)
+            {
+                var unresolved = new List<(SpotifyTrackInfo Rep, List<int> Indices)>();
+                foreach (var group in workGroups)
+                {
+                    string uKey = BuildSharedUriKey(group.Rep.Uri);
+                    if (uKey.Length > 0 && uriMatches.TryGetValue(uKey, out var uriCand) && IsValidSharedCacheHit(group.Rep, uriCand))
+                    {
+                        AcceptGroup(group.Rep, group.Indices, uriCand);
+                    }
+                    else
+                    {
+                        unresolved.Add(group);
+                    }
+                }
+                afterUri = unresolved;
+            }
+        }
+
+        if (afterUri.Count == 0 || stage1Failed)
+            return afterUri;
+
+        var fallbackIsrcKeys = new List<string>(afterUri.Count);
+        var fallbackIsrcSeen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (rep, _) in afterUri)
+        {
+            string iKey = BuildSharedIsrcKey(rep.Isrc);
+            if (iKey.Length > 0 && fallbackIsrcSeen.Add(iKey)) fallbackIsrcKeys.Add(iKey);
+        }
+        if (fallbackIsrcKeys.Count == 0)
+            return afterUri;
+
+        var (isrcMatches, _) = await api.LookupSharedMatchCacheDetailedAsync(fallbackIsrcKeys, ct).ConfigureAwait(false);
+        if (isrcMatches.Count == 0)
+            return afterUri;
+
+        var remainingAfterIsrc = new List<(SpotifyTrackInfo Rep, List<int> Indices)>();
+        foreach (var group in afterUri)
+        {
+            string iKey = BuildSharedIsrcKey(group.Rep.Isrc);
+            if (iKey.Length > 0 && isrcMatches.TryGetValue(iKey, out var isrcCand) && IsValidSharedCacheHit(group.Rep, isrcCand))
+            {
+                AcceptGroup(group.Rep, group.Indices, isrcCand);
+            }
+            else
+            {
+                remainingAfterIsrc.Add(group);
+            }
+        }
+        return remainingAfterIsrc;
+    }
+
+    private static async Task StoreNewlyMatchedTracksAsync(
+        ConcurrentQueue<(SpotifyTrackInfo Rep, Track Resolved)> newlyMatched,
+        MixerApi api,
+        CancellationToken ct)
+    {
+        var entries = new List<MixerApi.SharedMatchCacheEntry>(newlyMatched.Count * 2);
+        var seenKeys = new HashSet<string>(StringComparer.Ordinal);
+
+        while (newlyMatched.TryDequeue(out var item))
+        {
+            var (rep, resolved) = item;
+            if (resolved is not { Id: > 0, Unavailable: false, SpatialOnly: false } ||
+                string.IsNullOrWhiteSpace(resolved.Title))
+                continue;
+
+            string uKey = BuildSharedUriKey(rep.Uri);
+            if (uKey.Length > 0 && seenKeys.Add(uKey))
+                entries.Add(new MixerApi.SharedMatchCacheEntry(uKey, resolved));
+
+            string isrc = Format.NormalizeIsrc(rep.Isrc) is { Length: > 0 } s ? s : Format.NormalizeIsrc(resolved.Isrc);
+            string iKey = BuildSharedIsrcKey(isrc);
+            if (iKey.Length > 0 && seenKeys.Add(iKey))
+                entries.Add(new MixerApi.SharedMatchCacheEntry(iKey, resolved));
+        }
+
+        if (entries.Count > 0)
+            await api.StoreSharedMatchCacheAsync(entries, ct).ConfigureAwait(false);
     }
 
     /// Reverse-resolves a TIDAL/ONDA Track to its corresponding Spotify track via Pathfinder v2

@@ -349,6 +349,7 @@ internal sealed record Mix(string Id, string Title, string Cover, int Total, Lis
     public string Revision {get;init;}="";
     [JsonIgnore] public string Curator {get;init;}="";
     [JsonIgnore] public bool IsEditorial {get;init;}
+    [JsonIgnore] public bool PublicPlaylist {get;init;}
     [JsonIgnore] public ArtistCredit? AlbumArtist {get;init;}
     [JsonIgnore] public bool Unavailable {get;init;}
     [JsonIgnore] public bool SpatialOnly {get;init;}
@@ -387,6 +388,7 @@ internal sealed record Mix(string Id, string Title, string Cover, int Total, Lis
         {
             Curator=Format.SafeTitle(author,120),
             IsEditorial=editorial,
+            PublicPlaylist=row.Yes("publicPlaylist"),
             Owned=row.Get("owned").ValueKind is JsonValueKind.True or JsonValueKind.False ? row.Yes("owned") : null,
             Revision=Format.SafeTitle(row.Str("revision",row.Str("lastUpdated")),80),
             AlbumArtist=albumArtist,

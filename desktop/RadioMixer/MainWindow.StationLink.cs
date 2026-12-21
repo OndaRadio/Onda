@@ -63,14 +63,17 @@ public partial class MainWindow
         Modal(Loc.T("LinkStationPlaylist"),V(Text(title,15,"Text",600),scroll.Spaced(0,14)));
     }
 
-    private sealed record LinkSnapshot(Mix Source,List<Track> Songs,SpotifyPlaylistInfo? Info=null,List<SpotifyTrackInfo>? Raw=null);
+    private sealed record LinkSnapshot(Mix Source,StationImport Report,SpotifyPlaylistInfo? Info=null,List<SpotifyTrackInfo>? Raw=null)
+    {
+        public List<Track> Songs=>Report.Songs;
+    }
 
-    private async Task<LinkSnapshot> ReadLinkSource(Mix source,CancellationToken ct)
+    private async Task<LinkSnapshot> ReadLinkSource(Mix source,CancellationToken ct,TextBlock progress)
     {
         if(source.Kind==ListKind.Personal)
         {
-            var full=await ReadSourceAsync(source,ct);
-            return new(full,RadioSongs(full.Tracks));
+            var (full,report)=await ReadTidalStationImport(source,ct,progress);
+            return new(full,report);
         }
         if(_spotifyClient is not {} client)throw new HumanError(Loc.T("LinkSpotifyAccountFirst"));
         var api=_api;
@@ -79,7 +82,7 @@ public partial class MainWindow
             throw new HumanError(Loc.T("LinkStationChanged"));
         var (matched,errors)=await _spotifyMatcher.ResolveBatchToTidalDetailedAsync(raw,api,null,ct);
         if(errors>0)throw new HumanError(Loc.T("SpotifyCatalogTransientError"));
-        return new(source with {Title=info.Name},RadioSongs(matched.OfType<Track>()),info,raw);
+        return new(source with {Title=info.Name},StationImport.FromSpotify(raw,matched),info,raw);
     }
 
     private void ReviewStationLink(string id,Mix source)
@@ -95,9 +98,14 @@ public partial class MainWindow
         var progress=Paragraph(Loc.T("ReadingPlaylist"),14,"Muted");
         StationOperation(Loc.T("LinkStationPlaylist"),PlaylistLabel(source),progress,async(ct,valid)=>
         {
-            var preview=await ReadLinkSource(source,ct);
+            var preview=await ReadLinkSource(source,ct,progress);
             if(!valid() || !Current())return;
-            if(preview.Songs.Count==0)throw new HumanError(Loc.T(preview.Raw is {Count:>0}?"SpotifyStationNoMatchedTracks":"EmptyPlaylist"));
+            if(preview.Songs.Count==0)
+            {
+                if(!preview.Report.HasSkipped)throw new HumanError(Loc.T("EmptyPlaylist"));
+                ShowImportResult(PlaylistLabel(preview.Source),preview.Report,"");
+                return;
+            }
             if(preview.Songs.Count>10000)throw new HumanError(Loc.T("StationTooLarge"));
             var station=await _api.MixerList(id,ct);
             if(!valid() || !Current())return;
@@ -127,7 +135,7 @@ public partial class MainWindow
             var source=preview.Source;
             string id=before.Id;
             var api=_api;
-            var fresh=await ReadLinkSource(source,ct);
+            var fresh=await ReadLinkSource(source,ct,progress);
             if(!valid())return;
             if(!current() || fresh.Source.Title!=source.Title ||
                !fresh.Songs.Select(t=>t.Id).SequenceEqual(preview.Songs.Select(t=>t.Id)))
@@ -179,7 +187,7 @@ public partial class MainWindow
                     hashes[source.Id]=MirrorFingerprint(fresh.Source.Title,fresh.Songs);
                     _stationChecks[id]=DateTimeOffset.UtcNow;
                     PresentStation(saved);
-                    Notify(Loc.F("SyncedWithTheRadio",PlaylistLabel(saved),Format.Count(saved.Total)));
+                    ShowImportResult(PlaylistLabel(saved),fresh.Report,Loc.F("SyncedWithTheRadio",PlaylistLabel(saved),Format.Count(saved.Total)));
                 }
                 catch
                 {

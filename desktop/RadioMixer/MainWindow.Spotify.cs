@@ -2997,6 +2997,7 @@ public partial class MainWindow
             .Where(pair => pair.Value != null && string.Equals(pair.Value.PlaylistId, spotifyKey, StringComparison.Ordinal) &&
                 SpotifySourceOf(pair.Key) == pair.Value)
             .OrderByDescending(pair => OnWheel(pair.Key))
+            .ThenByDescending(pair => Store.Stations.Any(s => s.Id == pair.Key))
             .Select(pair => pair.Key)
             .ToList();
         if (Store.Prefs.SpotifyMirrors.TryGetValue(spotifyKey, out var legacyId) &&
@@ -3007,6 +3008,124 @@ public partial class MainWindow
             ids.Add(legacyId);
         }
         return ids;
+    }
+
+    private string? FindStoredSpotifyMirrorCandidate(string spotifyKey)
+    {
+        if (!SpotifyLinked || !_api.SignedIn || _api.Personal) return null;
+        string apiKey = AccountKey(_api);
+        string spKey = SpotifyAccountKey();
+        if (apiKey.Length == 0 || spKey.Length == 0) return null;
+
+        var scoped = Store.Prefs.SpotifySources
+            .Where(pair => Format.MixerId(pair.Key) && pair.Value != null &&
+                string.Equals(pair.Value.PlaylistId, spotifyKey, StringComparison.Ordinal) &&
+                pair.Value.Profile == apiKey && pair.Value.SpotifyProfile == spKey)
+            .OrderByDescending(pair => OnWheel(pair.Key))
+            .ThenByDescending(pair => Store.Stations.Any(s => s.Id == pair.Key))
+            .Select(pair => pair.Key)
+            .FirstOrDefault();
+        if (scoped != null) return scoped;
+
+        if (Store.Prefs.SpotifyMirrors.TryGetValue(spotifyKey, out var legacyId) &&
+            Format.MixerId(legacyId) &&
+            !Store.Prefs.SpotifySources.ContainsKey(legacyId))
+        {
+            if (spotifyKey == SpotifyFavoritesId)
+            {
+                bool hasAnyScopedFav = Store.Prefs.SpotifySources.Values.Any(s =>
+                    s != null && s.Profile == apiKey && s.PlaylistId == SpotifyFavoritesId);
+                if (!hasAnyScopedFav) return legacyId;
+            }
+            else if (_spotifyLibrary.Any(m => m.Id == spotifyKey))
+            {
+                return legacyId;
+            }
+        }
+        return null;
+    }
+
+    private void PruneStaleSpotifyMirrorBinding(string stationId)
+    {
+        bool changed = Store.Prefs.SpotifySources.Remove(stationId);
+        foreach (var old in Store.Prefs.SpotifyMirrors
+            .Where(pair => string.Equals(pair.Value, stationId, StringComparison.Ordinal))
+            .Select(pair => pair.Key).ToList())
+        {
+            Store.Prefs.SpotifyMirrors.Remove(old);
+            _lastSpotifyMirroredHash.Remove(old);
+            changed = true;
+        }
+        _library.RemoveAll(m => m.Kind == ListKind.Mixer && m.Id == stationId);
+        _stationData.Remove(stationId);
+        _lastSpotifyStationHash.Remove(stationId);
+        if (changed) PersistStationBinding();
+    }
+
+    private async Task<string?> EnsureReusableSpotifyMirrorAsync(
+        string? existing,
+        string spotifyKey,
+        IReadOnlyList<SpotifyTrackInfo> rawTracks,
+        CancellationToken ct)
+    {
+        existing ??= FindMirroredSpotifyMixerId(spotifyKey);
+        if (existing == null)
+        {
+            string? storedCandidate = FindStoredSpotifyMirrorCandidate(spotifyKey);
+            if (storedCandidate != null)
+            {
+                try
+                {
+                    var remote = await _api.MixerList(storedCandidate, ct);
+                    if (remote.Id == storedCandidate)
+                    {
+                        if (_library.All(m => m.Kind != ListKind.Mixer || m.Id != storedCandidate))
+                            _library.Insert(0, remote);
+                        existing = storedCandidate;
+                        if (remote.Tracks.Count > 0)
+                            _spotifyMatcher.SeedKnownTidalTracks(rawTracks, remote.Tracks);
+                        return existing;
+                    }
+                }
+                catch (System.Net.Http.HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound && !OnWheel(storedCandidate))
+                {
+                    PruneStaleSpotifyMirrorBinding(storedCandidate);
+                    return null;
+                }
+            }
+            return null;
+        }
+
+        if (_stationData.TryGetValue(existing, out var cachedStation) && cachedStation.Tracks.Count > 0)
+        {
+            _spotifyMatcher.SeedKnownTidalTracks(rawTracks, cachedStation.Tracks);
+            return existing;
+        }
+
+        var libEntry = _library.FirstOrDefault(m => m.Kind == ListKind.Mixer && m.Id == existing);
+        if (libEntry is { Tracks.Count: > 0 })
+        {
+            _spotifyMatcher.SeedKnownTidalTracks(rawTracks, libEntry.Tracks);
+            return existing;
+        }
+
+        // Off-wheel or post-restart summary entry: fetch its server track list once to seed
+        // SpotifyMatcher before batch resolution and confirm the playlist still exists on the server.
+        if (libEntry is not { Total: 0 })
+        {
+            try
+            {
+                var remote = await _api.MixerList(existing, ct);
+                if (remote.Id == existing && remote.Tracks.Count > 0)
+                    _spotifyMatcher.SeedKnownTidalTracks(rawTracks, remote.Tracks);
+            }
+            catch (System.Net.Http.HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound && !OnWheel(existing))
+            {
+                PruneStaleSpotifyMirrorBinding(existing);
+                return null;
+            }
+        }
+        return existing;
     }
 
     private bool HasStoredSpotifyBinding(string spotifyKey)
@@ -3241,7 +3360,8 @@ public partial class MainWindow
         }
         if ((existing == null || !OnWheel(existing)) && Store.Stations.Count >= 16) { Notify(Loc.T("WheelFull")); return; }
         bool isFav = source.Kind == ListKind.SpotifyFavorites || source.Id == SpotifyFavoritesId;
-        if (isFav && existing == null && string.IsNullOrWhiteSpace(customTitle) && HasOtherFavoritesStation(true, null))
+        if (isFav && existing == null && FindStoredSpotifyMirrorCandidate(source.Id) == null &&
+            string.IsNullOrWhiteSpace(customTitle) && HasOtherFavoritesStation(true, null))
         {
             string suggested = Workspace.SuggestFavoritesStationTitle(Loc.T("SpotifyFavorites"), SpotifyDisplayName, CollectKnownStationTitles());
             Prompt(Loc.T("NameFavoritesStationTitle"), Loc.T("NameFavoritesStationHint"), suggested, Loc.T("AddToRadio"), chosen =>
@@ -3286,6 +3406,9 @@ public partial class MainWindow
                 rawTracks = res.Tracks;
             }
 
+            existing = await EnsureReusableSpotifyMirrorAsync(existing, source.Id, rawTracks, ct);
+            if (!valid()) return;
+
             if (rawTracks.Count == 0 && existing == null)
                 throw new HumanError(Loc.T("ThisSpotifyPlaylistIsEmpty"));
 
@@ -3327,14 +3450,14 @@ public partial class MainWindow
                 throw new HumanError(Loc.T(existing != null ? "SpotifyStationSyncTransientError" : "SpotifyCatalogTransientError"));
             }
 
-            var resolved = matched.OfType<Track>().ToList();
-            var songs = RadioSongs(resolved);
-            int matchedPlayable = matched.Count(t => t != null && t.Id > 0 && !t.Unavailable && !t.SpatialOnly);
-            int unavailable = rawTracks.Count - matchedPlayable;
-            int duplicates = Math.Max(0, matchedPlayable - songs.Count);
-
-            if (songs.Count == 0 && rawTracks.Count > 0)
-                throw new HumanError(Loc.T("SpotifyStationNoMatchedTracks"));
+            var report = StationImport.FromSpotify(rawTracks, matched);
+            var songs = report.Songs;
+            if (songs.Count == 0 && report.HasSkipped)
+            {
+                // Never replace a working station with an empty result.
+                ShowImportResult(explicitTitle ?? info?.Name ?? PlaylistLabel(source), report, "");
+                return;
+            }
 
             string title = explicitTitle ?? (isFav ? SpotifyFavoritesMirrorTitle : (info?.Name ?? source.Title));
             progress.Text = Loc.F("SyncingItem", Format.Count(songs.Count));
@@ -3342,14 +3465,36 @@ public partial class MainWindow
             await _mirrorWriter.WaitAsync(ct);
             try
             {
-                if (!valid() || existing != FindMirroredSpotifyMixerId(source.Id)) return;
-                var saved = await StationSnapshotAsync(_api, existing, title, songs, ct, (sent, total) =>
-                {
-                    if (total > MixerApi.MaxPlaylistWriteBatch)
-                        Dispatcher.InvokeAsync(() => { if (valid()) progress.Text = Loc.F("SyncedOfTracks", sent, total); });
-                });
                 if (!valid()) return;
-                if (existing == null) _library.Insert(0, saved);
+                var latestExisting = FindMirroredSpotifyMixerId(source.Id);
+                if (latestExisting != existing)
+                {
+                    if (existing == null && latestExisting != null && !OnWheel(latestExisting))
+                        existing = latestExisting;
+                    else
+                        return;
+                }
+                Mix saved;
+                try
+                {
+                    saved = await StationSnapshotAsync(_api, existing, title, songs, ct, (sent, total) =>
+                    {
+                        if (total > MixerApi.MaxPlaylistWriteBatch)
+                            Dispatcher.InvokeAsync(() => { if (valid()) progress.Text = Loc.F("SyncedOfTracks", sent, total); });
+                    });
+                }
+                catch (System.Net.Http.HttpRequestException ex) when (existing != null && !OnWheel(existing) && ex.StatusCode == System.Net.HttpStatusCode.NotFound)
+                {
+                    PruneStaleSpotifyMirrorBinding(existing);
+                    existing = null;
+                    saved = await StationSnapshotAsync(_api, null, title, songs, ct, (sent, total) =>
+                    {
+                        if (total > MixerApi.MaxPlaylistWriteBatch)
+                            Dispatcher.InvokeAsync(() => { if (valid()) progress.Text = Loc.F("SyncedOfTracks", sent, total); });
+                    });
+                }
+                if (!valid()) return;
+                if (_library.All(m => m.Kind != ListKind.Mixer || m.Id != saved.Id)) _library.Insert(0, saved);
                 bool isExternalUrl = !isFav && info?.CanEditItems != true && !_spotifyPlaylists.Any(p => p.Id == source.Id);
                 BindSpotifySource(saved.Id, source.Id, isExternalUrl, explicitTitle != null ? true : null);
                 UpdateSpotifyDealerWatchedPlaylists();
@@ -3366,13 +3511,8 @@ public partial class MainWindow
                 if (_page == Page.Playlist && SamePlaylist(_activeList, source) && _readingPlaylist == null)
                     DrawList(_activeList!);
 
-                Notify(unavailable > 0 && duplicates > 0
-                    ? Loc.F("SpotifyStationAddedPartialDupes", Format.Count(songs.Count), unavailable, duplicates)
-                    : unavailable > 0
-                        ? Loc.F("SpotifyStationAddedPartial", Format.Count(songs.Count), unavailable)
-                        : duplicates > 0
-                            ? Loc.F("SpotifyStationAddedDupes", PlaylistLabel(saved), Format.Count(songs.Count), duplicates)
-                            : Loc.F("SpotifyStationAddedAll", PlaylistLabel(saved), Format.Count(songs.Count)));
+                ShowImportResult(PlaylistLabel(saved), report,
+                    Loc.F("SpotifyStationAddedAll", PlaylistLabel(saved), Format.Count(songs.Count)));
             }
             finally { _mirrorWriter.Release(); }
         });
@@ -3701,39 +3841,38 @@ public partial class MainWindow
                 if (transientErrors > 0)
                     throw new HumanError(Loc.T("SpotifyCatalogTransientError"));
 
-                var songs = RadioSongs(resolved.OfType<Track>());
-                int skipped = rawTracks.Count - songs.Count;
-
+                Mix? destination = null;
+                if (existingMixerList != null)
+                {
+                    destination = await api.MixerList(existingMixerList.Id, token);
+                    if (!Valid()) return;
+                    if (destination.Total != destination.Tracks.Count)
+                        throw new HumanError(Loc.T("PlaylistCheckIncompleteTryAgain"));
+                }
+                var report = StationImport.FromSpotify(rawTracks, resolved, destination?.Tracks.Select(t => t.Id));
+                var songs = report.Songs;
+                string title = destination?.Title ?? (!string.IsNullOrWhiteSpace(customName) ? customName : info.Name);
                 if (songs.Count == 0)
                 {
-                    EndDialog();
-                    Notify(Loc.T("SpotifyStationNoMatchedTracks"));
+                    ShowImportResult(title, report, "");
                     return;
                 }
 
                 state.Text = Loc.T("Saving");
-                if (existingMixerList != null)
+                if (destination != null)
                 {
-                    var fullExisting = await api.MixerList(existingMixerList.Id, token);
-                    if (!Valid()) return;
-                    var existingIds = fullExisting.Tracks.Select(t => t.Id).ToHashSet();
-                    var missing = songs.Where(t => existingIds.Add(t.Id)).ToList();
-                    if (missing.Count > 0)
+                    int sent = 0;
+                    foreach (var chunk in songs.Chunk(MixerApi.MaxPlaylistWriteBatch))
                     {
-                        int sent = 0;
-                        foreach (var chunk in missing.Chunk(MixerApi.MaxPlaylistWriteBatch))
-                        {
-                            if (!Valid()) return;
-                            await api.AddTracksBatch(existingMixerList.Id, chunk, token);
-                            sent += chunk.Length;
-                            if (missing.Count > MixerApi.MaxPlaylistWriteBatch && Valid())
-                                state.Text = Loc.F("SyncedOfTracks", sent, missing.Count);
-                        }
+                        if (!Valid()) return;
+                        await api.AddTracksBatch(destination.Id, chunk, token);
+                        sent += chunk.Length;
+                        if (songs.Count > MixerApi.MaxPlaylistWriteBatch && Valid())
+                            state.Text = Loc.F("SyncedOfTracks", sent, songs.Count);
                     }
                 }
                 else
                 {
-                    string title = !string.IsNullOrWhiteSpace(customName) ? customName : info.Name;
                     await api.SaveStationCopy(null, title, songs, token, (sent, total) =>
                     {
                         if (total > MixerApi.MaxPlaylistWriteBatch)
@@ -3742,9 +3881,9 @@ public partial class MainWindow
                 }
 
                 if (!Valid()) return;
-                EndDialog();
+                if (!report.HasSkipped) EndDialog();
+                ShowImportResult(title, report, Loc.F("ImportCompleteFoundSkipped", Format.Count(songs.Count), 0));
                 await RefreshLibrary(_profileRevision);
-                Notify(Loc.F("ImportCompleteFoundSkipped", Format.Count(songs.Count), skipped));
             }
             catch (SpotifyAuthException ex) when (ex.RequiresReauth) { EndDialog(); OnSpotifySessionExpired(); }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { }

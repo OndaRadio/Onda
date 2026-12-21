@@ -93,6 +93,7 @@ ONDA supports x64 portals and compatibility layers including **Vodka**, **LARP**
 ### In-Game Stations & Volume
 - When connected, ONDA displays **Game running** in the bottom bar.
 - The **Stations** page manages up to **16** stations on the native Radio Wheel, including station order, shuffle, renaming, and startup station. Changes to active wheel slots take effect on the next game launch.
+- When you add or manually sync a Spotify or TIDAL playlist, **Skipped tracks** lists any songs unavailable on ONDA and any duplicates. The numbers refer to the original playlist. For longer lists, search by title or artist. Background sync stays quiet.
 - Select any track on Windows to send it directly to the in-game radio (up to 100 tracks per batch). The progress bar follows the in-game radio, and toggling Shuffle updates the next unqueued pick while keeping already-buffered audio intact.
 - The Windows volume slider and audio output selector hide while connected to the game: the plugin uses `volume_gain` in `%LOCALAPPDATA%\OndaRadio\RadioPlugin.json` (default `0.50`). Your previous desktop volume and audio output device are restored automatically upon disconnecting.
 
