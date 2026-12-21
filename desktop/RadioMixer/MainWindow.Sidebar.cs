@@ -36,6 +36,7 @@ public partial class MainWindow
             var style=(_profileRevision,_tidalRevision,_spotifyRevision,Loc.Code,_railCollapsed);
             if(_railStyle!=style)
             {
+                EndSidebarDrag();
                 if(_railStyle==null)
                 {
                     RailScroll.ScrollChanged+=SidebarScrolled;
@@ -76,7 +77,10 @@ public partial class MainWindow
                 if(icon.Child is TextBlock glyph)glyph.FontSize=17;
             }
             string query=_railCollapsed?"":_railQuery.Trim();
-            _railItems=FilteredSidebarPlaylists(query).ToList();
+            var items=FilteredSidebarPlaylists(query).ToList();
+            if(_sidebarDrag!=null && !_railItems.Select(m=>(m.Kind,m.Id)).SequenceEqual(items.Select(m=>(m.Kind,m.Id))))
+                EndSidebarDrag();
+            _railItems=items;
             UpdateSidebarRows();
             // Reveal a newly opened list once. Playback ticks and background
             // updates must not pull the user back while browsing the sidebar.
@@ -96,8 +100,7 @@ public partial class MainWindow
             .DistinctBy(m=>(m.Kind,m.Id))
             .Where(m=>query.Length==0 || Loc.Culture.CompareInfo.IndexOf(PlaylistLabel(m)??"",query,
                 CompareOptions.IgnoreCase|CompareOptions.IgnoreNonSpace)>=0)
-            // Stable ordering keeps the provider's order below the pinned lists.
-            .OrderBy(m=>m.Kind is ListKind.Favorites or ListKind.SpotifyFavorites ? -1 : PlaylistPinOrder(m));
+            .OrderBy(SidebarPlaylistPosition);
 
     private IEnumerable<Mix> SidebarPlaylists()
     {
@@ -334,6 +337,7 @@ public partial class MainWindow
         var rows=PlaylistStack.Children;
         if(last==0)
         {
+            if(_sidebarDrag!=null)EndSidebarDrag();
             _railEntries.Clear();
             rows.Clear();
             if(!_railCollapsed)
@@ -345,6 +349,8 @@ public partial class MainWindow
         }
         var keep=new HashSet<(ListKind,string)>();
         for(int i=start;i<end;i++)keep.Add((_railItems[i].Kind,_railItems[i].Id));
+        if(_sidebarDrag is {Preview:null} pending && !keep.Contains((pending.Playlist.Kind,pending.Playlist.Id)))
+            EndSidebarDrag();
         foreach(var key in _railEntries.Keys.Where(k=>!keep.Contains(k)).ToArray())
         {
             rows.Remove(_railEntries[key].Root);
@@ -363,6 +369,7 @@ public partial class MainWindow
             if(needsUpdate)
             {
                 entry.SetCompact(_railCollapsed);
+                entry.Root.Opacity=_sidebarDrag is {Preview:not null} drag && drag.Index==i ? .45 : 1;
                 bool active=_page==Page.Playlist && SamePlaylist(_activeList,mix);
                 bool source=GameIntegrationEnabled && _link.Connected
                     ? _link.Current is { Tuned:true,ManualQueue:false } live && live.StationId==mix.Id
@@ -425,6 +432,8 @@ public partial class MainWindow
                 else window.SidebarRowKeyDown(e,_index);
             };
             _pin=window.PlaylistPinButton(()=>_mix,"SidebarPlaylistPin",15,28);
+            if(_pin!=null)
+                _open.PreviewMouseLeftButtonDown+=(_,e)=>window.BeginSidebarDrag(_open,_mix,_index,e);
             _pin?.Put(Root);
             _badge=Card(_signal,9,"Base").SizeTo(19,19).Put(Root);
             _badge.IsHitTestVisible=false;

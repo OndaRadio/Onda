@@ -48,7 +48,7 @@ public partial class MainWindow
     {
         if(!GameIntegrationEnabled || _isolated || _shutting || _link.Connected ||
             _gameProbeCts!=null || Environment.TickCount64<_nextGameProbe)return;
-        _nextGameProbe=Environment.TickCount64+2500;
+        _nextGameProbe=Environment.TickCount64+(_pendingGameHandoff!=null?450:2500);
         var probe=_gameProbeCts=CancellationTokenSource.CreateLinkedTokenSource(Life);
         string? configuredGame=Store.GameFile;
         var handoff=_pendingGameHandoff;
@@ -114,11 +114,20 @@ public partial class MainWindow
         {
             _detectedHostExePath=null;
         }
-        if(_gameDetected==running)return;
-        _gameDetected=running;
-        if(running && !_link.Connected)
+        if(_gameDetected==running)
         {
-            PauseDesktopForGameLaunch();
+            if(!running && _pendingGameHandoff!=null && !_link.Connected)
+            {
+                CompleteGameHandoff();
+                RefreshGameSettingsIfOpen();
+            }
+            return;
+        }
+        _gameDetected=running;
+        if(running)
+        {
+            CancelGameHandoffHydration();
+            if(!_link.Connected)PauseDesktopForGameLaunch();
         }
         UpdateOutputPolicy();
         if(!running && _pendingGameHandoff!=null)

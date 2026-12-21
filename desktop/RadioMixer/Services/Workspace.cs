@@ -29,6 +29,7 @@ internal sealed class Preferences
     public bool MiniAlwaysOnTop {get;set;}
     public string AudioOutputId {get;set;} = "";
     public Dictionary<string,int> PlaylistPins {get;set;} = [];
+    public Dictionary<string,int> SidebarPlaylistOrder {get;set;} = [];
     public string GamePath {get;set;} = "";
     public string VodkaModsPath {get;set;} = "";
     public string PrimaryStation {get;set;} = "";
@@ -56,6 +57,7 @@ internal sealed class Preferences
     public Dictionary<string,StationSource> StationSources {get;set;} = [];
     public Dictionary<string,SpotifyStationSource> SpotifySources {get;set;} = [];
     public Dictionary<long,string> TrackCovers {get;set;} = [];
+    public string LastCleanupVersion {get;set;} = "";
 }
 
 internal sealed class TidalLibraryCache
@@ -326,7 +328,8 @@ internal sealed class Workspace
         Endpoints.SetCustomServer(Prefs.CustomServerUrl);
 #endif
         Prefs.Favorites ??= []; Prefs.Played ??= [];
-        Prefs.PlaylistPins ??= [];
+        Prefs.PlaylistPins = SanitizePlaylistOrder(Prefs.PlaylistPins);
+        Prefs.SidebarPlaylistOrder = SanitizePlaylistOrder(Prefs.SidebarPlaylistOrder);
         if(string.IsNullOrWhiteSpace(Prefs.AudioOutputId) || Prefs.AudioOutputId.Length>1024 ||
            Prefs.AudioOutputId.Any(char.IsControl))Prefs.AudioOutputId="";
         Prefs.CommunityStations ??= []; Prefs.PersonalStations ??= [];
@@ -336,6 +339,7 @@ internal sealed class Workspace
         Prefs.StationSources ??= [];
         Prefs.SpotifySources ??= [];
         Prefs.TrackCovers ??= [];
+        Prefs.LastCleanupVersion = SanitizeCleanupVersion(Prefs.LastCleanupVersion);
         Prefs.PreviewVolume = Math.Clamp(Prefs.PreviewVolume,0,1);
         if (!Endpoints.CommunityAllowed(Prefs.Community ?? "")) Prefs.Community = Endpoints.Existing;
         // The ZIP ships a template so extracting an upgrade cannot replace an existing radio
@@ -383,6 +387,17 @@ internal sealed class Workspace
             origin = Endpoints.Existing;
         }
 #endif
+        if (cfg != null && !InvalidConfig && !PrivateProfile && File.Exists(RadioFile) &&
+            DjProgramme.TryUpgradeLegacyMoodQueries(Config))
+        {
+            try
+            {
+                var upgradedBytes = JsonSerializer.SerializeToUtf8Bytes(Config, Json);
+                AtomicWrite(RadioFile, upgradedBytes, backup: false);
+                _lastHash = SHA256.HashData(upgradedBytes);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
         bool migratedFromPersonal = false;
         if(!PrivateProfile && origin == Endpoints.Personal)
         {
@@ -664,6 +679,7 @@ internal sealed class Workspace
                         {
                             File.Move(temp, fullTarget, overwrite: true);
                         }
+                        StorageMaintenance.NotifyFileWritten(fullTarget);
                         return;
                     }
                     catch (Exception ex) when (attempt < maxReplaceAttempts && (ex is IOException or UnauthorizedAccessException))
@@ -1068,7 +1084,67 @@ internal sealed class Workspace
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { }
     }
 
-    public void SavePreferences() => AtomicWrite(PrefsFile,JsonSerializer.SerializeToUtf8Bytes(Prefs, Json));
+    internal const int MaxPlaylistOrderEntries = 4096;
+    internal const int MaxPlaylistOrderKeyLength = 256;
+    internal const int MaxCleanupVersionLength = 64;
+
+    internal static bool IsValidPlaylistOrderKey(string? key) =>
+        !string.IsNullOrWhiteSpace(key) &&
+        key.Length <= MaxPlaylistOrderKeyLength &&
+        !key.Any(char.IsControl);
+
+    internal static Dictionary<string, int> SanitizePlaylistOrder(
+        Dictionary<string, int>? raw,
+        IReadOnlySet<string>? preserveKeys = null)
+    {
+        var clean = new Dictionary<string, int>(StringComparer.Ordinal);
+        if (raw is not { Count: > 0 }) return clean;
+        var valid = raw
+            .Where(pair => IsValidPlaylistOrderKey(pair.Key) && pair.Value is >= 0 and < int.MaxValue)
+            .OrderBy(pair => pair.Value)
+            .ThenBy(pair => pair.Key, StringComparer.Ordinal)
+            .ToList();
+        if (valid.Count > MaxPlaylistOrderEntries && preserveKeys is { Count: > 0 })
+        {
+            int toDrop = valid.Count - MaxPlaylistOrderEntries;
+            var dropped = new HashSet<int>();
+            for (int i = valid.Count - 1; i >= 0 && dropped.Count < toDrop; i--)
+                if (!preserveKeys.Contains(valid[i].Key)) dropped.Add(i);
+            for (int i = valid.Count - 1; i >= 0 && dropped.Count < toDrop; i--)
+                dropped.Add(i);
+            for (int i = 0; i < valid.Count; i++)
+                if (!dropped.Contains(i)) clean.TryAdd(valid[i].Key, clean.Count);
+            return clean;
+        }
+        foreach (var pair in valid)
+        {
+            if (clean.Count >= MaxPlaylistOrderEntries) break;
+            clean.TryAdd(pair.Key, clean.Count);
+        }
+        return clean;
+    }
+
+    internal static string SanitizeCleanupVersion(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return "";
+        string trimmed = raw.Trim();
+        if (trimmed.Length > MaxCleanupVersionLength || trimmed.Any(char.IsControl))
+            return "";
+        return trimmed;
+    }
+
+    internal void SanitizePreferenceBounds()
+    {
+        Prefs.PlaylistPins = SanitizePlaylistOrder(Prefs.PlaylistPins);
+        Prefs.SidebarPlaylistOrder = SanitizePlaylistOrder(Prefs.SidebarPlaylistOrder);
+        Prefs.LastCleanupVersion = SanitizeCleanupVersion(Prefs.LastCleanupVersion);
+    }
+
+    public void SavePreferences()
+    {
+        SanitizePreferenceBounds();
+        AtomicWrite(PrefsFile, JsonSerializer.SerializeToUtf8Bytes(Prefs, Json));
+    }
     public TidalLibraryCache? ReadTidalCache(string libraryKey)
     {
         if(string.IsNullOrWhiteSpace(libraryKey))return null;

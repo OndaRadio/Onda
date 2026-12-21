@@ -62,11 +62,12 @@ public partial class MainWindow
         _hintTime.Tick += (_, _) => HideVolumeHint();
         _scrollTimer.Tick += (_, _) => ScrollFrame();
         ConfigureTrackGestures();
+        ConfigureSidebarDrag();
         // Some mouse drivers expose the thumb buttons as browser commands.
         CommandBindings.Add(new CommandBinding(NavigationCommands.BrowseBack, (_, e) => { BrowseButton(false); e.Handled = true; }));
         CommandBindings.Add(new CommandBinding(NavigationCommands.BrowseForward, (_, e) => { BrowseButton(true); e.Handled = true; }));
-        PreviewMouseDown += (_, _) => SetKeyboardCues(false);
-        PreviewTouchDown += (_, _) => SetKeyboardCues(false);
+        PreviewMouseDown += (_, _) => { SetKeyboardCues(false); ClearProgressFocus(); };
+        PreviewTouchDown += (_, _) => { SetKeyboardCues(false); ClearProgressFocus(); };
         PreviewMouseDown += ScrollPress;
         PreviewMouseMove += (_, e) => { if (_scrollTarget != null) ScrollPointer(Pointer(e, InputHints).Y); };
         PreviewMouseUp += ScrollRelease;
@@ -388,12 +389,14 @@ public partial class MainWindow
     }
     private void CancelInput()
     {
+        EndSidebarDrag();
         EndTrackGesture();
         StopAutoScroll();
         EndVolume();
     }
     protected override void OnPreviewKeyDown(KeyEventArgs e)
     {
+        if(_sidebarDrag!=null && e.Key==Key.Escape){EndSidebarDrag();e.Handled=true;return;}
         if(_trackGesture!=null && e.Key==Key.Escape){EndTrackGesture();e.Handled=true;return;}
         bool navigateButtons = e.Key == Key.Tab || (e.OriginalSource is ButtonBase &&
             e.Key is Key.Up or Key.Down or Key.Left or Key.Right);

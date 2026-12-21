@@ -74,6 +74,7 @@ public partial class MainWindow : Window
         EditStations.Content=Icon("sliders-horizontal",18,"Muted");
         SetupNavigation();
         SetupTransport();SetupMini();SetupAudioOutput();SetupTaskbarTransport();
+        InitializeUpdaterState();
         _link.Updated+=OnRadio;_link.Unavailable+=GameUnavailable;
         int discordTick=0,idleTick=0;
         _clock.Tick+=(_,_)=>{
@@ -88,6 +89,7 @@ public partial class MainWindow : Window
         _poll.Tick+=(_,_)=>{
             if(_shutting)return;
             if(GameIntegrationEnabled)CheckGamePresence();
+            PollUpdaterGameState();
             if(_signingIn)return;
             if(_api.ConsumeVersionRevoked() is {} revoked){HandleClientVersionRevoked(revoked);return;}
             if(_api.ConsumeExpiration()&&_api.SignedIn){Logout(true);return;}
@@ -97,7 +99,7 @@ public partial class MainWindow : Window
         _save.Tick+=(_,_)=>PersistPreferencesAsync();
         _saveTidalCache.Tick+=(_,_)=>PersistTidalCacheAsync();
         _saveSpotifyCache.Tick+=(_,_)=>PersistSpotifyCacheAsync();
-        _toasts.Tick+=(_,_)=>{_toasts.Stop();Toast.Visibility=MiniNotice.Visibility=Visibility.Collapsed;};
+        _toasts.Tick+=(_,_)=>{_toasts.Stop();Toast.Visibility=MiniNotice.Visibility=Visibility.Collapsed;ToastIcon.Visibility=Visibility.Collapsed;ToastIcon.Content=null;Toast.BorderBrush=BrushFor("#383838");_toasts.Interval=TimeSpan.FromSeconds(4);};
         _tidalSync.Tick+=(_,_)=>CheckCollections(false);
         _spotifySync.Tick+=(_,_)=>{if(_ready && !_shutting && !_isolated && SpotifyLinked)Run(()=>SyncSpotifyExternalChangesAsync(false),true);};
         Activated+=(_,_)=>{if(!_choosingUsageMode)CheckCollections(true);};
@@ -124,8 +126,50 @@ public partial class MainWindow : Window
         if(Store.Warning!=null)Notify(Store.Warning);
         _clock.Start();_poll.Start();_tidalSync.Start();_spotifySync.Start();
         if(GameIntegrationEnabled)CheckGamePresence();
-        if(!_isolated)Run(InitializeProfile);
-        if(!_isolated && !Store.PrivateProfile && Store.Prefs.AutoUpdate && LauncherUpdater.IsConfigured)Run(()=>CheckUpdates(true),true);
+        if(!_isolated)
+        {
+            StartStorageMaintenance();
+            Run(InitializeProfile);
+        }
+        StartLauncherUpdates();
+    }
+    private void StartStorageMaintenance()
+    {
+        var context=StorageMaintenance.CreateSnapshotContext(
+            Store,
+            resolveActivePlaybackFiles:()=>
+            {
+                var session=Store.ReadSession();
+                if(session is not { User.Id.Length: > 0 })return [];
+                return [
+                    Store.PlaybackFile(Store.AccountOrigin,session.User.Id),
+                    Store.PlaybackFile(Store.ClientOrigin,session.User.Id),
+                    Store.PlaybackFile(Store.Origin,session.User.Id)
+                ];
+            });
+        var token=Life;
+        _=Task.Run(()=>
+        {
+            if(token.IsCancellationRequested)return;
+            var report=StorageMaintenance.Run(context);
+            if(token.IsCancellationRequested || _shutting)return;
+            if(!report.SettingsUnreadable &&
+               !report.ConfigUnreadable &&
+               !string.IsNullOrEmpty(report.CurrentVersion) &&
+               !string.Equals(context.PreviousCleanupVersion,report.CurrentVersion,StringComparison.Ordinal))
+            {
+                try
+                {
+                    Dispatcher.BeginInvoke(()=>
+                    {
+                        if(_shutting)return;
+                        Store.Prefs.LastCleanupVersion=report.CurrentVersion;
+                        SaveSoon();
+                    });
+                }
+                catch(Exception ex) when(ex is TaskCanceledException or InvalidOperationException){}
+            }
+        });
     }
     private void SetInitialLibrary()
     {
@@ -374,6 +418,7 @@ public partial class MainWindow : Window
     {
         if(_shutting)return;
         _shutting=true;
+        DisposeUpdaterState();
         _discordPresence?.Dispose();
         UpdateMediaKeys();
         if(!_choosingUsageMode)SaveDesktopSession();
@@ -396,7 +441,11 @@ public partial class MainWindow : Window
         _save.Stop();
         if(_shutting)return;
         byte[] bytes;
-        try{bytes=System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(Store.Prefs,Workspace.Json);}
+        try
+        {
+            Store.SanitizePreferenceBounds();
+            bytes=System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(Store.Prefs,Workspace.Json);
+        }
         catch(Exception ex){if(!_shutting)Notify(Friendly.Error(ex));return;}
         long gen;
         lock(_prefsPersistGate)gen=++_prefsSaveGen;
@@ -432,19 +481,21 @@ public partial class MainWindow : Window
         _settings.Content=Icon("settings",18,_page==Page.Settings?"Text":"Muted");
         _settings.Background=_page==Page.Settings?BrushFor("Input"):Brushes.Transparent;
         QueueButton.Content=Icon("list-music",19,_page==Page.Queue?"Signal":"Text");
+        RefreshUpdateHeader();
     }
     private void Navigate(Page page) => NavigateCore(page, null);
     private void NavigateCore(Page page, Mix? playlist)
     {
         if(_choosingUsageMode)return;
         if(!GameIntegrationEnabled && page==Page.Stations)page=Page.Home;
+        EndSidebarDrag();
         EndTrackGesture();
         if(Store.PrivateProfile && !_api.SignedIn && page!=Page.Settings)page=Page.Home;
         RememberPage(page, playlist);
         _playlistFromLibrary=playlist!=null && (playlist.Kind==ListKind.Favorites && TidalLinked || playlist.Kind==ListKind.SpotifyFavorites && SpotifyLinked || LibraryVersion(playlist)!=null);
         ExpandPlayer();
         EndDialog(); CancelView();
-        _artistView=null;_albumReveal=null;
+        _artistView=null;_albumReveal=null;_updateCard=null;
         _audioSummary=null;_queueLabel=null;_trackList=null;_playlistFilter=null;_appendPage=null;_retryPage=null;_visibleTracks=[];
         if(page!=Page.Library)_libraryScroll=null;
         if(page!=Page.Search){_searchBody=null;_searchHeading=null;_searchTracks=[];}
@@ -528,7 +579,25 @@ public partial class MainWindow : Window
         if(resizing && _workspaceSize==(width,wide))return;
         _workspaceSize=(width,wide);
         bool panelChanged=ArrangeWorkspace(width,wide);
+        FitUpdatePillHeader(width);
         if(panelChanged || !resizing)RefreshPlaybackPanels();
+    }
+    private void FitUpdatePillHeader(double width)
+    {
+        if(UpdatePill.Visibility!=Visibility.Visible)return;
+        var locked=Store.PrivateProfile && !_api.SignedIn;
+        if(locked)return;
+        UpdatePill.MaxWidth=width<960?156:width<1140?186:220;
+        UpdatePill.Measure(new Size(UpdatePill.MaxWidth,34));
+        double pillSpace=Math.Ceiling(Math.Min(UpdatePill.DesiredSize.Width,UpdatePill.MaxWidth))+8;
+        const double frameLimit=2640;
+        double edge=Math.Round(Math.Max(0,width-1040)/40);
+        double inset=Math.Max(edge,(width-frameLimit)/2);
+        double captionGap=Math.Max(0,inset-130);
+        var account=Math.Clamp(145+(width-1140)*.20,_api.SignedIn?100:128,228);
+        var reserved=BrandColumn.Width.Value+78+Math.Max(AccountBtn.MinWidth,account)+9+pillSpace+36+79+127+9+54;
+        var search=Math.Min(SearchColumn.Width.Value,Math.Max(142,width-inset-captionGap-reserved));
+        SearchColumn.Width=new GridLength(Math.Floor(search));
     }
     private void HomeSizeChanged(object s,SizeChangedEventArgs e){if(_ready && _page==Page.Home)RefitHome();}
     private void MinClick(object s,RoutedEventArgs e)=>WindowState=WindowState.Minimized;
@@ -603,13 +672,33 @@ public partial class MainWindow : Window
     {
         if(_shutting||string.IsNullOrWhiteSpace(message))return;
         AudioDetails.Visibility=Visibility.Collapsed;
+        ToastIcon.Visibility=Visibility.Collapsed;
+        ToastIcon.Content=null;
+        Toast.BorderBrush=BrushFor("#383838");
         Toast.IsHitTestVisible=false;
-        _toasts.Stop();ToastMessage.Text=message;Toast.Visibility=Visibility.Visible;
+        _toasts.Stop();
+        _toasts.Interval=TimeSpan.FromSeconds(4);
+        ToastMessage.Text=message;Toast.Visibility=Visibility.Visible;
+        if(_mini){MiniNotice.Text=message;MiniNotice.ToolTip=message;MiniNotice.Visibility=Visibility.Visible;}
+        _toasts.Start();
+    }
+    private void NotifyUpdateSuccess(string message)
+    {
+        if(_shutting||string.IsNullOrWhiteSpace(message))return;
+        AudioDetails.Visibility=Visibility.Collapsed;
+        ToastIcon.Content=Icon("circle-check",17,"#4ADE80");
+        ToastIcon.Visibility=Visibility.Visible;
+        Toast.BorderBrush=BrushFor("#1F5137");
+        Toast.IsHitTestVisible=false;
+        _toasts.Stop();
+        _toasts.Interval=TimeSpan.FromSeconds(6);
+        ToastMessage.Text=message;Toast.Visibility=Visibility.Visible;
         if(_mini){MiniNotice.Text=message;MiniNotice.ToolTip=message;MiniNotice.Visibility=Visibility.Visible;}
         _toasts.Start();
     }
     private void Modal(string title,UIElement view,double width=465,Action? onClose=null,bool keepTask=false,bool dismissOnBackdrop=true)
     {
+        EndSidebarDrag();
         EndTrackGesture();
         ExpandPlayer();
         if (!Overlay.IsVisible)_focusBefore=Keyboard.FocusedElement;

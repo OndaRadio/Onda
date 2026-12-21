@@ -6,7 +6,7 @@ internal static class GameActivity
 {
     internal static bool IsRunning()
     {
-        foreach (var name in new[] { "larp", "vodka", "darner", "game_scarlett_master", "victory", "xcl",
+        foreach (var name in new[] { "larp", "vodka", "tequila", "darner", "game_scarlett_master", "victory", "xcl",
             "foxhound", "kelvaroq" })
         {
             var matches = Process.GetProcessesByName(name);

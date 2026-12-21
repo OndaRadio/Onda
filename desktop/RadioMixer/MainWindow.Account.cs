@@ -12,22 +12,113 @@ public partial class MainWindow
     private bool _checking;
     private bool _revokedModalOpen;
     private int _signInSeq;
-    private UpdateStatus? _update;
+    private UpdateSnapshot _updateSnapshot = CreateFallbackUpdateSnapshot();
+    private UpdateSnapshot? _pendingUpdateSnapshot;
+    private int _updateUiScheduled;
+    private bool _updaterSubscribed;
+    private bool _postUpdateToastShown;
+    private bool _retryDownloadOnFailure;
+    private bool _lastKnownGameRunningForUpdate;
+    private long _nextUpdaterGameProbe;
+    private int _probingUpdaterGame;
+    private string _lastHeaderPillKey = "";
     private Task<bool?>? _tidalService;
     private DateTimeOffset _tidalChecked;
     internal bool CheckPublicServiceInTest { get; init; }
+    internal Func<bool>? TestUpdateConfigured { get; set; }
+    internal Func<CancellationToken, Task<UpdateStatus>>? TestCheckUpdatesAsync { get; set; }
+    internal Func<IProgress<UpdateDownloadProgress>?, CancellationToken, Task<UpdateStatus>>? TestDownloadUpdatesAsync { get; set; }
+    internal Func<Task<bool>>? TestStartInstallAsync { get; set; }
+    internal Func<bool>? TestIsGameRunning { get; set; }
+    internal Action? TestShutdownForUpdate { get; set; }
+    internal Func<string?>? TestConsumeJustUpdatedNotification { get; set; }
 
     private RadioMixer.Personal.BrokerAuthHeaders? CreateBrokerHeaders(HttpMethod method, Uri url, string? dpopNonce) =>
         Volatile.Read(ref _api) is { Personal: false } a && a.CreateDpopHeadersFor(method, url, dpopNonce) is { } h
             ? new RadioMixer.Personal.BrokerAuthHeaders(h.Scheme, h.Parameter, h.DpopProof)
             : null;
 
+    private static string AssemblyVersionString()
+    {
+        var v = typeof(App).Assembly.GetName().Version;
+        if (v == null) return "1.0.0.0";
+        return $"{Math.Max(0, v.Major)}.{Math.Max(0, v.Minor)}.{Math.Max(0, v.Build)}.{Math.Max(0, v.Revision)}";
+    }
+
+    private static UpdateSnapshot CreateFallbackUpdateSnapshot() =>
+        new(UpdatePhase.Idle, AssemblyVersionString(), null, 0, 0, 0, UpdateFailureKind.None, "", null);
+
+    private bool IsUpdateConfigured => TestUpdateConfigured?.Invoke() ?? LauncherUpdater.IsConfigured;
+    private bool IsUpdateBlockedByGameUi() =>
+        TestIsGameRunning?.Invoke() ?? (_updateSnapshot.Phase == UpdatePhase.WaitingForGame || _link.Connected || _gameDetected);
+    private static bool IsUpdateBusyPhase(UpdatePhase phase) =>
+        phase is UpdatePhase.Checking or UpdatePhase.Downloading or UpdatePhase.Verifying or UpdatePhase.Applying;
+
+    private UpdatePhase EffectiveUpdatePhase()
+    {
+        if (!IsUpdateConfigured) return UpdatePhase.Idle;
+        var phase = _updateSnapshot.Phase;
+        if (phase == UpdatePhase.ReadyToRestart && IsUpdateBlockedByGameUi())
+            return UpdatePhase.WaitingForGame;
+        if (phase == UpdatePhase.WaitingForGame && TestIsGameRunning != null && !TestIsGameRunning())
+            return UpdatePhase.ReadyToRestart;
+        return phase;
+    }
+
+    private static string FormatVersionTag(string? version)
+    {
+        if (string.IsNullOrWhiteSpace(version)) return "";
+        var trimmed = version.Trim();
+        return trimmed.StartsWith("v", StringComparison.OrdinalIgnoreCase) ? trimmed : "v" + trimmed;
+    }
+
+    private string CurrentUpdateVersionTag()
+    {
+        var raw = string.IsNullOrWhiteSpace(_updateSnapshot.CurrentVersion)
+            ? AssemblyVersionString()
+            : _updateSnapshot.CurrentVersion;
+        return FormatVersionTag(raw);
+    }
+
+    private static string FormatMegabytes(long bytes)
+    {
+        double mb = Math.Max(0, bytes) / (1024d * 1024d);
+        return mb.ToString("0.0", Loc.Culture);
+    }
+
+    private static string FormatUpdateFailureMessage(UpdateSnapshot snapshot)
+    {
+        if (!string.IsNullOrWhiteSpace(snapshot.LastError))
+        {
+            string localized = Loc.Message(snapshot.LastError);
+            if (!string.Equals(localized, snapshot.LastError, StringComparison.Ordinal) || Loc.Code == "it-IT")
+                return localized;
+        }
+        return snapshot.FailureKind switch
+        {
+            UpdateFailureKind.Unconfigured => Loc.T("UpdateUnconfiguredDetail"),
+            UpdateFailureKind.Network => Loc.T("UpdateChannelUnavailable"),
+            UpdateFailureKind.Verification => Loc.T("UpdateVerificationFailed"),
+            UpdateFailureKind.IncompatibleSchema => Loc.T("UpdateIncompatibleSchema"),
+            UpdateFailureKind.FileSystem => Loc.T("UpdatePreparationFailed"),
+            UpdateFailureKind.GameRunning => string.IsNullOrWhiteSpace(snapshot.AvailableVersion)
+                ? Loc.T("CloseGameBeforeInstall")
+                : Loc.F("UpdateWaitingGameHeadline", FormatVersionTag(snapshot.AvailableVersion)),
+            UpdateFailureKind.InstallAborted => Loc.T("UpdateCanceled"),
+            _ => string.IsNullOrWhiteSpace(snapshot.LastError)
+                ? Loc.T("UpdateUnknownError")
+                : Loc.Message(snapshot.LastError)
+        };
+    }
+
     private void HandleClientVersionRevoked(ClientVersionRevokedException ex)
     {
         if (_shutting) return;
         // Preserve the saved Google session on disk; trigger signed updater check so the user
         // resumes seamlessly after updating.
-        if (!Store.PrivateProfile && LauncherUpdater.IsConfigured && !_checking && _update?.State != UpdateState.Ready)
+        var phase = EffectiveUpdatePhase();
+        if (!Store.PrivateProfile && IsUpdateConfigured && !_checking &&
+            phase is not (UpdatePhase.ReadyToRestart or UpdatePhase.WaitingForGame or UpdatePhase.Applying))
             Run(() => CheckUpdates(auto: true, forceDownload: true), silent: true);
         if (_revokedModalOpen)
         {
@@ -36,13 +127,14 @@ public partial class MainWindow
         }
         _revokedModalOpen = true;
         var actions = new List<UIElement> { ActionButton(Loc.T("Close"), EndDialog).Spaced(0, 0, 8) };
-        if (!Store.PrivateProfile && LauncherUpdater.IsConfigured)
+        if (!Store.PrivateProfile && IsUpdateConfigured)
         {
-            bool ready = _update?.State == UpdateState.Ready;
-            actions.Add(ActionButton(ready ? Loc.T("Restart") : Loc.T("OpenUpdates"), () =>
+            bool ready = EffectiveUpdatePhase() is UpdatePhase.ReadyToRestart or UpdatePhase.WaitingForGame;
+            actions.Add(ActionButton(ready ? Loc.T("RestartAndUpdate") : Loc.T("OpenUpdates"), () =>
             {
                 EndDialog();
-                if (_update?.State == UpdateState.Ready) Run(() => CheckUpdates(false));
+                if (EffectiveUpdatePhase() is UpdatePhase.ReadyToRestart or UpdatePhase.WaitingForGame)
+                    Run(() => CheckUpdates(false));
                 else
                 {
                     Navigate(Page.Settings);
@@ -94,8 +186,22 @@ public partial class MainWindow
             caption.Text=Loc.T("LinkTidalAccount");
         }
     }
-    private string? _progressText;
-    private TextBlock? _updateLabel;
+    private sealed class UpdateCardRefs
+    {
+        public required Border Card;
+        public required TextBlock VersionText;
+        public required Border StateBadge;
+        public required ContentControl StateBadgeIcon;
+        public required TextBlock StateBadgeText;
+        public required TextBlock HeadlineText;
+        public required TextBlock DetailText;
+        public required Border ProgressHost;
+        public required ProgressBar ProgressBar;
+        public required Button PrimaryButton;
+        public required ContentControl PrimaryButtonIcon;
+        public required TextBlock PrimaryButtonText;
+    }
+    private UpdateCardRefs? _updateCard;
     private TextBlock? _accountName, _companionName;
     private void FitAccountNames()
     {
@@ -648,6 +754,7 @@ public partial class MainWindow
     {
         _activeList=null;
         _directConnectNote=null;
+        _updateCard=null;
         var version=typeof(App).Assembly.GetName().Version;
         var g=Screen(Loc.T("Settings"),$"ONDA {version?.ToString(version.Revision>0?4:3)}   ·   Windows x64"+(Store.PrivateProfile?Loc.T("PersonalEdition"):""),LanguagePicker());
         var panel=GridOf("* 44 *","auto auto");panel.Margin=new Thickness(0,0,14,24);
@@ -804,6 +911,15 @@ public partial class MainWindow
     private void AddLauncherSettings(Panel launcher)
     {
         Section(launcher,Loc.T("Launcher"),true);
+        if(Store.PrivateProfile)
+            Setting(Loc.T("PrivateProfile"),Loc.T("LocalSessionDescription"),Icon("lock-keyhole",19,"Muted")).Put(launcher);
+        else
+        {
+            BuildUpdateStatusCard().Put(launcher);
+            PaintUpdateCard();
+            var automatic=Toggle(Store.Prefs.AutoUpdate,value=>{Store.Prefs.AutoUpdate=value;SaveSoon();},Loc.T("AutomaticUpdates"));
+            Setting(Loc.T("AutomaticUpdates"),Loc.T("AutoUpdateDescription"),automatic).Put(launcher);
+        }
         Setting(Loc.T("UsageMode"),Loc.T("UsageModeHint"),UsageModePicker()).Put(launcher);
         Setting(Loc.T("DiscordPresenceTitle"),Loc.T("DiscordPresenceDescription"),
             Toggle(Store.Prefs.DiscordPresence,value=>{
@@ -812,17 +928,543 @@ public partial class MainWindow
                 SaveSoon();
             },Loc.T("DiscordPresenceTitle"))).Put(launcher);
         Setting(Loc.T("ReducedMotion"),Loc.T("ReduceTransitionsBetweenPages"),Toggle(Store.Prefs.CompactAnimations,value=>{Store.Prefs.CompactAnimations=value;SaveSoon();},Loc.T("ReduceMotion"))).Put(launcher);
-        if(Store.PrivateProfile)
-            Setting(Loc.T("PrivateProfile"),Loc.T("LocalSessionDescription"),Icon("lock-keyhole",19,"Muted")).Put(launcher);
+    }
+
+    private void InitializeUpdaterState()
+    {
+        if (!_isolated && !Store.PrivateProfile)
+            _updateSnapshot = LauncherUpdater.Snapshot;
+        else
+            _updateSnapshot = CreateFallbackUpdateSnapshot();
+        RefreshUpdateHeader();
+    }
+
+    private void StartLauncherUpdates()
+    {
+        if (Store.PrivateProfile) return;
+        if (!_isolated)
+        {
+            if (!_updaterSubscribed)
+            {
+                LauncherUpdater.StateChanged += OnUpdaterStateChanged;
+                _updaterSubscribed = true;
+            }
+            _updateSnapshot = LauncherUpdater.Snapshot;
+            if (LauncherUpdater.ConsumeJustUpdatedNotification() is { Length: > 0 } updatedVersion)
+                ShowPostUpdateConfirmation(updatedVersion);
+        }
+        RefreshUpdateUi();
+        if (!_isolated && Store.Prefs.AutoUpdate && IsUpdateConfigured)
+            Run(() => CheckUpdates(true), true);
+    }
+
+    private void DisposeUpdaterState()
+    {
+        if (!_updaterSubscribed) return;
+        LauncherUpdater.StateChanged -= OnUpdaterStateChanged;
+        _updaterSubscribed = false;
+    }
+
+    private void OnUpdaterStateChanged(UpdateSnapshot snapshot)
+    {
+        if (_shutting) return;
+        Volatile.Write(ref _pendingUpdateSnapshot, snapshot);
+        if (Interlocked.Exchange(ref _updateUiScheduled, 1) != 0) return;
+        try
+        {
+            Dispatcher.BeginInvoke(() =>
+            {
+                Interlocked.Exchange(ref _updateUiScheduled, 0);
+                if (_shutting) return;
+                if (Volatile.Read(ref _pendingUpdateSnapshot) is { } next)
+                    ApplyUpdateSnapshot(next);
+            });
+        }
+        catch (Exception ex) when (ex is TaskCanceledException or InvalidOperationException)
+        {
+            Interlocked.Exchange(ref _updateUiScheduled, 0);
+        }
+    }
+
+    private void PollUpdaterGameState()
+    {
+        if (_shutting || Store.PrivateProfile) return;
+        if (_updateSnapshot.Phase is not (UpdatePhase.ReadyToRestart or UpdatePhase.WaitingForGame)) return;
+        bool knownRunning = IsUpdateBlockedByGameUi();
+        if (knownRunning != _lastKnownGameRunningForUpdate)
+        {
+            _lastKnownGameRunningForUpdate = knownRunning;
+            RefreshUpdateUi();
+        }
+        if (_isolated || Environment.TickCount64 < _nextUpdaterGameProbe) return;
+        _nextUpdaterGameProbe = Environment.TickCount64 + 2000;
+        if (Interlocked.Exchange(ref _probingUpdaterGame, 1) != 0) return;
+        _ = Task.Run(() =>
+        {
+            try { LauncherUpdater.RefreshGameState(); }
+            catch (Exception) { }
+            finally { Interlocked.Exchange(ref _probingUpdaterGame, 0); }
+        });
+    }
+
+    private void ShowPostUpdateConfirmation(string version)
+    {
+        if (_shutting || string.IsNullOrWhiteSpace(version)) return;
+        string clean = version.Trim().TrimStart('v', 'V');
+        if (clean.Length == 0) return;
+        _updateSnapshot = _updateSnapshot with
+        {
+            CurrentVersion = clean,
+            JustUpdatedVersion = clean
+        };
+        if (!_postUpdateToastShown)
+        {
+            _postUpdateToastShown = true;
+            if (Store.Warning == null)
+                NotifyUpdateSuccess(Loc.F("UpdateCompletedToast", FormatVersionTag(clean)));
+        }
+        RefreshUpdateUi();
+    }
+
+    internal void ApplyUpdateSnapshotForTest(UpdateSnapshot snapshot, bool? configured = null)
+    {
+        if (configured.HasValue) TestUpdateConfigured = () => configured.Value;
+        ApplyUpdateSnapshot(snapshot);
+    }
+
+    internal void TriggerPostUpdateStartupForTest(string version, bool configured = true)
+    {
+        TestUpdateConfigured = () => configured;
+        _postUpdateToastShown = false;
+        ShowPostUpdateConfirmation(version);
+    }
+
+    private void ApplyUpdateSnapshot(UpdateSnapshot snapshot)
+    {
+        if (_shutting) return;
+        _updateSnapshot = snapshot;
+        _lastKnownGameRunningForUpdate = IsUpdateBlockedByGameUi();
+        if (!_postUpdateToastShown && !string.IsNullOrEmpty(snapshot.JustUpdatedVersion))
+        {
+            string? pending = TestConsumeJustUpdatedNotification != null
+                ? TestConsumeJustUpdatedNotification()
+                : (!_isolated ? LauncherUpdater.ConsumeJustUpdatedNotification() : null);
+            if (!string.IsNullOrEmpty(pending))
+            {
+                ShowPostUpdateConfirmation(pending);
+                return;
+            }
+        }
+        RefreshUpdateUi();
+    }
+
+    private void RefreshUpdateUi()
+    {
+        if (_shutting) return;
+        PaintUpdateCard();
+        RefreshUpdateHeader();
+    }
+
+    private Border BuildUpdateStatusCard()
+    {
+        var versionText = Text("", 12.5, "Muted", 600);
+        versionText.FlowDirection = FlowDirection.LeftToRight;
+        versionText.HorizontalAlignment = HorizontalAlignment.Left;
+        System.Windows.Automation.AutomationProperties.SetAutomationId(versionText, "UpdateCurrentVersion");
+
+        var badgeIcon = new ContentControl { VerticalAlignment = VerticalAlignment.Center };
+        var badgeText = Text("", 11.5, "Text", 650);
+        badgeText.Spaced(5, 0, 0, 0);
+        var badge = new Border
+        {
+            CornerRadius = new CornerRadius(11),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(9, 3, 9, 3),
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(10, 0, 0, 0),
+            Child = H(badgeIcon, badgeText)
+        };
+        System.Windows.Automation.AutomationProperties.SetAutomationId(badge, "UpdateStateBadge");
+
+        var header = GridOf("* auto");
+        versionText.Put(header, 0);
+        badge.Put(header, 1);
+
+        var headline = Paragraph("", 14.5, "Text", 650).Spaced(0, 10);
+        System.Windows.Automation.AutomationProperties.SetAutomationId(headline, "UpdateHeadline");
+
+        var detail = Paragraph("", 12.5, "Muted").Spaced(0, 4);
+        System.Windows.Automation.AutomationProperties.SetAutomationId(detail, "UpdateDetail");
+
+        var progressBar = new ProgressBar
+        {
+            Style = (Style)FindResource("UpdateProgressBarStyle"),
+            Minimum = 0,
+            Maximum = 100,
+            Value = 0
+        };
+        System.Windows.Automation.AutomationProperties.SetAutomationId(progressBar, "UpdateProgressBar");
+        var progressHost = new Border
+        {
+            Margin = new Thickness(0, 12, 0, 0),
+            Visibility = Visibility.Collapsed,
+            Child = progressBar
+        };
+
+        var btnIcon = new ContentControl { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) };
+        var btnText = Text("", 13, "Text", 650);
+        var primaryButton = ButtonOf(H(btnIcon, btnText), HandleUpdatePrimaryAction, style: "Round");
+        primaryButton.Height = 36;
+        primaryButton.Padding = new Thickness(15, 0, 15, 0);
+        primaryButton.HorizontalAlignment = HorizontalAlignment.Left;
+        primaryButton.Margin = new Thickness(0, 14, 0, 0);
+        System.Windows.Automation.AutomationProperties.SetAutomationId(primaryButton, "UpdatePrimaryAction");
+
+        var card = new Border
+        {
+            Background = BrushFor("Panel"),
+            BorderBrush = BrushFor("Line"),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(16, 14, 16, 14),
+            Margin = new Thickness(0, 10, 0, 6),
+            Child = V(header, headline, detail, progressHost, primaryButton)
+        };
+        System.Windows.Automation.AutomationProperties.SetAutomationId(card, "UpdateStatusCard");
+
+        _updateCard = new UpdateCardRefs
+        {
+            Card = card,
+            VersionText = versionText,
+            StateBadge = badge,
+            StateBadgeIcon = badgeIcon,
+            StateBadgeText = badgeText,
+            HeadlineText = headline,
+            DetailText = detail,
+            ProgressHost = progressHost,
+            ProgressBar = progressBar,
+            PrimaryButton = primaryButton,
+            PrimaryButtonIcon = btnIcon,
+            PrimaryButtonText = btnText
+        };
+        return card;
+    }
+
+    private void PaintUpdateCard()
+    {
+        if (_page != Page.Settings || _updateCard is not { } ui || _shutting) return;
+
+        string currentTag = CurrentUpdateVersionTag();
+        string targetTag = FormatVersionTag(_updateSnapshot.AvailableVersion);
+        string justUpdatedTag = FormatVersionTag(_updateSnapshot.JustUpdatedVersion);
+        bool configured = IsUpdateConfigured;
+        var phase = EffectiveUpdatePhase();
+
+        void SetBadge(string bg, string border, string fg, string iconName, string label)
+        {
+            ui.StateBadge.Background = BrushFor(bg);
+            ui.StateBadge.BorderBrush = BrushFor(border);
+            ui.StateBadgeIcon.Content = Icon(iconName, 13, fg);
+            ui.StateBadgeText.Text = label;
+            ui.StateBadgeText.Foreground = BrushFor(fg);
+            System.Windows.Automation.AutomationProperties.SetName(ui.StateBadge, label);
+        }
+
+        void SetButton(string label, string iconName, string tone, bool enabled)
+        {
+            string ink = tone is "Text" or "Signal" ? "#111214" : "Text";
+            ui.PrimaryButton.Background = BrushFor(tone);
+            ui.PrimaryButtonIcon.Content = Icon(iconName, 15, ink);
+            ui.PrimaryButtonText.Text = label;
+            ui.PrimaryButtonText.Foreground = BrushFor(ink);
+            ui.PrimaryButton.IsEnabled = enabled;
+            System.Windows.Automation.AutomationProperties.SetName(ui.PrimaryButton, label);
+        }
+
+        void SetDetail(string? text)
+        {
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                ui.DetailText.Text = "";
+                ui.DetailText.Visibility = Visibility.Collapsed;
+            }
+            else
+            {
+                ui.DetailText.Text = text;
+                ui.DetailText.Visibility = Visibility.Visible;
+            }
+        }
+
+        void SetProgress(bool visible, bool indeterminate, double value)
+        {
+            ui.ProgressHost.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
+            ui.ProgressBar.IsIndeterminate = indeterminate;
+            ui.ProgressBar.Value = Math.Clamp(value, 0, 100);
+        }
+
+        bool showArrowInVersion = phase is UpdatePhase.Downloading or UpdatePhase.Verifying or UpdatePhase.ReadyToRestart or UpdatePhase.WaitingForGame or UpdatePhase.Applying
+            && targetTag.Length > 0;
+        ui.VersionText.Text = showArrowInVersion ? $"ONDA {currentTag} → {targetTag}" : $"ONDA {currentTag}";
+
+        if (!configured)
+        {
+            SetBadge("#1E1E20", "#323236", "Muted", "info", Loc.T("UpdateBadgeUnconfigured"));
+            ui.HeadlineText.Text = Loc.T("UpdateUnconfiguredDetail");
+            SetDetail(null);
+            SetProgress(false, false, 0);
+            SetButton(Loc.T("CheckForUpdates"), "refresh-cw", "Input", false);
+            return;
+        }
+
+        if (phase is UpdatePhase.Idle or UpdatePhase.UpToDate && justUpdatedTag.Length > 0)
+        {
+            SetBadge("#122B1E", "#1F5137", "#4ADE80", "circle-check", Loc.T("UpdateBadgeUpdated"));
+            ui.HeadlineText.Text = Loc.F("UpdateCompletedToast", justUpdatedTag);
+            SetDetail(Loc.F("UpdateCompletedDetail", justUpdatedTag));
+            SetProgress(false, false, 0);
+            SetButton(Loc.T("CheckForUpdates"), "refresh-cw", "Input", !_checking);
+            return;
+        }
+
+        switch (phase)
+        {
+            case UpdatePhase.UpToDate:
+                SetBadge("#122B1E", "#1F5137", "#4ADE80", "circle-check", Loc.T("UpdateBadgeUpToDate"));
+                ui.HeadlineText.Text = Loc.F("UpdateUpToDateDetail", currentTag);
+                SetDetail(null);
+                SetProgress(false, false, 0);
+                SetButton(Loc.T("CheckForUpdates"), "refresh-cw", "Input", !_checking);
+                break;
+
+            case UpdatePhase.Checking:
+                SetBadge("#1C1F26", "#343A46", "Text", "loader", Loc.T("UpdateBadgeChecking"));
+                ui.HeadlineText.Text = Loc.T("CheckingUpdates");
+                SetDetail(Loc.T("UpdateCheckingDetail"));
+                SetProgress(false, false, 0);
+                SetButton(Loc.T("UpdateBadgeChecking"), "loader", "Input", false);
+                break;
+
+            case UpdatePhase.Available:
+                SetBadge("#2E1610", "#7A321F", "#FF8562", "circle-arrow-up", Loc.T("UpdateBadgeAvailable"));
+                ui.HeadlineText.Text = targetTag.Length > 0
+                    ? $"\u200E{currentTag} → {targetTag}\u200E"
+                    : Loc.T("NewVersionAvailable");
+                SetDetail(Loc.T("UpdateAvailableDetail"));
+                SetProgress(false, false, 0);
+                SetButton(Loc.T("UpdateNow"), "download", "Text", !_checking);
+                break;
+
+            case UpdatePhase.Downloading:
+            {
+                int pct = Math.Clamp(_updateSnapshot.DownloadPercent, 0, 100);
+                string versionArg = targetTag.Length > 0 ? targetTag : currentTag;
+                SetBadge("#2E1610", "#7A321F", "#FF8562", "download", Loc.T("UpdateBadgeDownloading"));
+                ui.HeadlineText.Text = _updateSnapshot.DownloadTotalBytes > 0
+                    ? Loc.F("UpdateDownloadingWithSize", versionArg, pct,
+                        FormatMegabytes(_updateSnapshot.DownloadBytesReceived),
+                        FormatMegabytes(_updateSnapshot.DownloadTotalBytes))
+                    : Loc.F("UpdateDownloadingPercent", versionArg, pct);
+                SetDetail(null);
+                SetProgress(true, false, pct);
+                SetButton(Loc.F("UpdatePillDownloading", pct), "download", "Input", false);
+                break;
+            }
+
+            case UpdatePhase.Verifying:
+                SetBadge("#1C1F26", "#343A46", "#FF8562", "shield-check", Loc.T("UpdateBadgeVerifying"));
+                ui.HeadlineText.Text = Loc.T("UpdateVerifyingDetail");
+                SetDetail(null);
+                SetProgress(true, true, 100);
+                SetButton(Loc.T("UpdateBadgeVerifying"), "shield-check", "Input", false);
+                break;
+
+            case UpdatePhase.ReadyToRestart:
+                SetBadge("#2E1610", "#7A321F", "#FF8562", "package-check", Loc.T("UpdateBadgeReady"));
+                ui.HeadlineText.Text = targetTag.Length > 0
+                    ? Loc.F("UpdateReadyHeadline", targetTag)
+                    : Loc.T("UpdateReady");
+                SetDetail(Loc.T("UpdateReadyDetail"));
+                SetProgress(false, false, 0);
+                SetButton(Loc.T("RestartAndUpdate"), "rotate-cw", "Signal", !_checking);
+                break;
+
+            case UpdatePhase.WaitingForGame:
+                SetBadge("#2B2010", "#6B4D1E", "#FBBF24", "gamepad-2", Loc.T("UpdateBadgeWaitingGame"));
+                ui.HeadlineText.Text = targetTag.Length > 0
+                    ? Loc.F("UpdateWaitingGameHeadline", targetTag)
+                    : Loc.T("CloseGameBeforeInstall");
+                SetDetail(Loc.T("UpdateWaitingGameDetail"));
+                SetProgress(false, false, 0);
+                SetButton(Loc.T("RestartAndUpdate"), "rotate-cw", "Input", !_checking);
+                break;
+
+            case UpdatePhase.Applying:
+                SetBadge("#2E1610", "#7A321F", "#FF8562", "rotate-cw", Loc.T("UpdateBadgeApplying"));
+                ui.HeadlineText.Text = targetTag.Length > 0
+                    ? Loc.F("UpdateApplyingHeadline", targetTag)
+                    : Loc.T("UpdateBadgeApplying");
+                SetDetail(null);
+                SetProgress(true, true, 100);
+                SetButton(Loc.T("UpdateBadgeApplying"), "rotate-cw", "Input", false);
+                break;
+
+            case UpdatePhase.Failed:
+                SetBadge("#2D1417", "#6E2932", "#FCA5A5", "circle-alert", Loc.T("UpdateBadgeFailed"));
+                ui.HeadlineText.Text = FormatUpdateFailureMessage(_updateSnapshot);
+                SetDetail(null);
+                SetProgress(false, false, 0);
+                SetButton(Loc.T("Retry"), "refresh-cw", "Text", !_checking);
+                break;
+
+            default:
+                SetBadge("#122B1E", "#1F5137", "#4ADE80", "circle-check", Loc.T("UpdateBadgeUpToDate"));
+                ui.HeadlineText.Text = Loc.F("UpdateUpToDateDetail", currentTag);
+                SetDetail(Loc.T("UpdateIdleDetail"));
+                SetProgress(false, false, 0);
+                SetButton(Loc.T("CheckForUpdates"), "refresh-cw", "Input", !_checking);
+                break;
+        }
+    }
+
+    private void RefreshUpdateHeader()
+    {
+        if (_shutting || UpdatePill == null) return;
+        bool visible = false;
+        string bg = "Input", border = "Line", iconName = "circle-arrow-up", iconFg = "Text", textFg = "Text";
+        string label = "", tip = "";
+        bool enabled = true;
+
+        if (!Store.PrivateProfile && IsUpdateConfigured)
+        {
+            string currentTag = CurrentUpdateVersionTag();
+            string targetTag = FormatVersionTag(_updateSnapshot.AvailableVersion);
+            switch (EffectiveUpdatePhase())
+            {
+                case UpdatePhase.Available:
+                    visible = true;
+                    bg = "#2E1610"; border = "#7A321F"; iconName = "circle-arrow-up"; iconFg = "#FF8562"; textFg = "Text";
+                    label = targetTag.Length > 0 ? Loc.F("UpdatePillAvailable", targetTag) : Loc.T("UpdateBadgeAvailable");
+                    tip = targetTag.Length > 0
+                        ? $"{Loc.T("UpdateBadgeAvailable")}  ·  {currentTag} → {targetTag}"
+                        : Loc.T("UpdateBadgeAvailable");
+                    break;
+
+                case UpdatePhase.Downloading:
+                {
+                    int pct = Math.Clamp(_updateSnapshot.DownloadPercent, 0, 100);
+                    string versionArg = targetTag.Length > 0 ? targetTag : currentTag;
+                    visible = true;
+                    bg = "#1C1F26"; border = "#343A46"; iconName = "download"; iconFg = "#FF8562"; textFg = "Text";
+                    label = Loc.F("UpdatePillDownloading", pct);
+                    tip = _updateSnapshot.DownloadTotalBytes > 0
+                        ? Loc.F("UpdateDownloadingWithSize", versionArg, pct,
+                            FormatMegabytes(_updateSnapshot.DownloadBytesReceived),
+                            FormatMegabytes(_updateSnapshot.DownloadTotalBytes))
+                        : Loc.F("UpdateDownloadingPercent", versionArg, pct);
+                    break;
+                }
+
+                case UpdatePhase.Verifying:
+                    visible = true;
+                    bg = "#1C1F26"; border = "#343A46"; iconName = "shield-check"; iconFg = "#FF8562"; textFg = "Text";
+                    label = Loc.T("UpdatePillVerifying");
+                    tip = Loc.T("UpdateVerifyingDetail");
+                    break;
+
+                case UpdatePhase.ReadyToRestart:
+                    visible = true;
+                    bg = "Signal"; border = "Signal"; iconName = "rotate-cw"; iconFg = "#111214"; textFg = "#111214";
+                    label = Loc.T("UpdatePillRestart");
+                    tip = targetTag.Length > 0 ? Loc.F("UpdateReadyHeadline", targetTag) : Loc.T("UpdateReady");
+                    break;
+
+                case UpdatePhase.WaitingForGame:
+                    visible = true;
+                    bg = "#2B2010"; border = "#6B4D1E"; iconName = "gamepad-2"; iconFg = "#FBBF24"; textFg = "#FDE68A";
+                    label = Loc.T("UpdatePillCloseGame");
+                    tip = targetTag.Length > 0 ? Loc.F("UpdateWaitingGameHeadline", targetTag) : Loc.T("CloseGameBeforeInstall");
+                    break;
+
+                case UpdatePhase.Applying:
+                    visible = true;
+                    bg = "#2E1610"; border = "#7A321F"; iconName = "rotate-cw"; iconFg = "#FF8562"; textFg = "Text";
+                    label = Loc.T("UpdateBadgeApplying");
+                    tip = targetTag.Length > 0 ? Loc.F("UpdateApplyingHeadline", targetTag) : Loc.T("UpdateBadgeApplying");
+                    enabled = false;
+                    break;
+            }
+        }
+
+        string nextKey = visible ? $"{Loc.Code}|{bg}|{border}|{iconName}|{label}|{tip}|{enabled}" : "hidden";
+        if (nextKey == _lastHeaderPillKey) return;
+        _lastHeaderPillKey = nextKey;
+
+        if (!visible)
+        {
+            UpdatePill.Visibility = Visibility.Collapsed;
+            UpdatePillText.Text = "";
+            UpdatePill.ToolTip = null;
+            System.Windows.Automation.AutomationProperties.SetName(UpdatePill, "");
+        }
         else
         {
-            var automatic=Toggle(Store.Prefs.AutoUpdate,value=>{Store.Prefs.AutoUpdate=value;SaveSoon();},Loc.T("AutomaticUpdates"));
-            Setting(Loc.T("AutomaticUpdates"),Loc.T("AutoUpdateDescription"),automatic).Put(launcher);
-            var bar=GridOf("* auto").Spaced(0,18).Put(launcher);
-            _updateLabel=Paragraph(_progressText??(_update==null?null:Loc.Message(_update.Message))??(LauncherUpdater.IsConfigured?Loc.T("CheckTheLauncherVersion"):Loc.T("TheUpdateChannelIsNotConfigured")),12.8).Spaced(0,0,16).Put(bar);
-            var button=ActionButton(_update?.State==UpdateState.Ready?Loc.T("Restart"):_update?.State==UpdateState.Available?Loc.T("Download"):Loc.T("CheckNow"),()=>Run(()=>CheckUpdates(false)),_update?.State==UpdateState.Ready?"rotate-cw":"refresh-cw");
-            button.IsEnabled=!_checking&&LauncherUpdater.IsConfigured;button.Put(bar,1);
+            UpdatePill.FlowDirection = Loc.Direction;
+            UpdatePill.Background = BrushFor(bg);
+            UpdatePill.BorderBrush = BrushFor(border);
+            UpdatePillIcon.Content = Icon(iconName, 14, iconFg);
+            UpdatePillText.Text = label;
+            UpdatePillText.Foreground = BrushFor(textFg);
+            UpdatePill.IsEnabled = enabled;
+            UpdatePill.ToolTip = tip;
+            System.Windows.Automation.AutomationProperties.SetName(UpdatePill, tip);
+            UpdatePill.Visibility = Visibility.Visible;
         }
+        SetZoom();
+    }
+
+    private void UpdatePillClick(object sender, RoutedEventArgs e)
+    {
+        if (_shutting || Store.PrivateProfile || !IsUpdateConfigured) return;
+        switch (EffectiveUpdatePhase())
+        {
+            case UpdatePhase.ReadyToRestart:
+                Run(() => CheckUpdates(auto: false));
+                break;
+
+            case UpdatePhase.WaitingForGame:
+            {
+                string targetTag = FormatVersionTag(_updateSnapshot.AvailableVersion);
+                Notify(targetTag.Length > 0
+                    ? Loc.F("UpdateWaitingGameHeadline", targetTag)
+                    : Loc.T("CloseGameBeforeInstall"));
+                if (_page != Page.Settings) Navigate(Page.Settings);
+                break;
+            }
+
+            case UpdatePhase.Available:
+                if (_page == Page.Settings) Run(() => CheckUpdates(auto: false));
+                else Navigate(Page.Settings);
+                break;
+
+            case UpdatePhase.Downloading:
+            case UpdatePhase.Verifying:
+                if (_page != Page.Settings) Navigate(Page.Settings);
+                break;
+        }
+    }
+
+    private void HandleUpdatePrimaryAction()
+    {
+        if (_shutting || Store.PrivateProfile || !IsUpdateConfigured) return;
+        var phase = EffectiveUpdatePhase();
+        if (IsUpdateBusyPhase(phase) || _checking) return;
+        if (phase is UpdatePhase.Idle or UpdatePhase.UpToDate && !string.IsNullOrEmpty(_updateSnapshot.JustUpdatedVersion))
+        {
+            if (!_isolated) LauncherUpdater.ClearJustUpdatedVersion();
+            _updateSnapshot = _updateSnapshot with { JustUpdatedVersion = null };
+        }
+        bool forceDownload = phase == UpdatePhase.Available || (phase == UpdatePhase.Failed && _retryDownloadOnFailure);
+        Run(() => CheckUpdates(auto: false, forceDownload: forceDownload));
     }
     private void TryGateway()=>Run(async()=>{
         if(_link.Connected){Notify(Loc.T("CloseGameBeforeSwitchingServices"));return;}
@@ -855,28 +1497,178 @@ public partial class MainWindow
     });
     private async Task CheckUpdates(bool auto, bool forceDownload = false)
     {
-        if(Store.PrivateProfile || _checking || !LauncherUpdater.IsConfigured)return;
-        if(_update?.State==UpdateState.Ready && !auto)
+        if (Store.PrivateProfile || _checking || !IsUpdateConfigured) return;
+        var currentPhase = EffectiveUpdatePhase();
+        if (currentPhase is UpdatePhase.ReadyToRestart or UpdatePhase.WaitingForGame && !auto)
         {
-            if(_link.Connected){Notify(Loc.T("CloseTheGameBeforeUpdating"));return;}
-            if(await LauncherUpdater.StartInstallAsync())Application.Current.Shutdown();
-            else Notify(Loc.Message(LauncherUpdater.LastInstallError));
+            if (IsUpdateBlockedByGameUi())
+            {
+                string targetTag = FormatVersionTag(_updateSnapshot.AvailableVersion);
+                RefreshUpdateUi();
+                Notify(targetTag.Length > 0
+                    ? Loc.F("UpdateWaitingGameHeadline", targetTag)
+                    : Loc.T("CloseGameBeforeInstall"));
+                return;
+            }
+            _checking = true;
+            _updateSnapshot = _updateSnapshot with { Phase = UpdatePhase.Applying, FailureKind = UpdateFailureKind.None, LastError = "" };
+            RefreshUpdateUi();
+            try
+            {
+                bool started = TestStartInstallAsync != null
+                    ? await TestStartInstallAsync()
+                    : await LauncherUpdater.StartInstallAsync();
+                if (started)
+                {
+                    if (TestShutdownForUpdate != null) TestShutdownForUpdate();
+                    else Application.Current.Shutdown();
+                    return;
+                }
+                if (TestStartInstallAsync == null)
+                    _updateSnapshot = LauncherUpdater.Snapshot;
+                else if (IsUpdateBlockedByGameUi())
+                    _updateSnapshot = _updateSnapshot with { Phase = UpdatePhase.ReadyToRestart, FailureKind = UpdateFailureKind.GameRunning };
+                else
+                    _updateSnapshot = _updateSnapshot with { Phase = UpdatePhase.Failed, FailureKind = UpdateFailureKind.Unknown, LastError = LauncherUpdater.LastInstallError };
+                RefreshUpdateUi();
+                Notify(EffectiveUpdatePhase() == UpdatePhase.WaitingForGame && !string.IsNullOrWhiteSpace(_updateSnapshot.AvailableVersion)
+                    ? Loc.F("UpdateWaitingGameHeadline", FormatVersionTag(_updateSnapshot.AvailableVersion))
+                    : FormatUpdateFailureMessage(_updateSnapshot));
+            }
+            finally
+            {
+                _checking = false;
+                if (!_shutting) RefreshUpdateUi();
+            }
             return;
         }
-        _checking=true;_progressText=Loc.T("CheckingUpdates");
-        if(_page==Page.Settings&&_updateLabel!=null)_updateLabel.Text=_progressText;
+
+        _checking = true;
+        bool shouldDownload = currentPhase == UpdatePhase.Available || forceDownload || (auto && Store.Prefs.AutoUpdate);
+        _retryDownloadOnFailure = shouldDownload;
+        _updateSnapshot = _updateSnapshot with
+        {
+            Phase = UpdatePhase.Checking,
+            FailureKind = UpdateFailureKind.None,
+            LastError = "",
+            DownloadBytesReceived = 0,
+            DownloadTotalBytes = 0,
+            DownloadPercent = 0
+        };
+        RefreshUpdateUi();
         try
         {
-            bool install=_update?.State==UpdateState.Available;
-            _update=await LauncherUpdater.CheckAsync(Life);
-            if(_update.State==UpdateState.Available && (auto&&Store.Prefs.AutoUpdate||install||forceDownload))
+            UpdateStatus status = TestCheckUpdatesAsync != null
+                ? await TestCheckUpdatesAsync(Life)
+                : await LauncherUpdater.CheckAsync(Life);
+
+            if (TestCheckUpdatesAsync == null)
+                _updateSnapshot = LauncherUpdater.Snapshot;
+            else
+                _updateSnapshot = SnapshotFromStatus(_updateSnapshot, status, IsUpdateBlockedByGameUi());
+            RefreshUpdateUi();
+
+            if (status.State == UpdateState.Available && shouldDownload)
             {
-                var progress=new Progress<double>(p=>{_progressText=Loc.F("UpdateProgress",p);if(_page==Page.Settings&&_updateLabel!=null)_updateLabel.Text=_progressText;});
-                _update=await LauncherUpdater.DownloadAsync(progress,Life);
+                if (TestDownloadUpdatesAsync != null)
+                {
+                    bool downloadFinished = false;
+                    var progress = new Progress<UpdateDownloadProgress>(p =>
+                    {
+                        if (_shutting || downloadFinished) return;
+                        if (_updateSnapshot.Phase is not (UpdatePhase.Checking or UpdatePhase.Available or UpdatePhase.Downloading))
+                            return;
+                        _updateSnapshot = _updateSnapshot with
+                        {
+                            Phase = UpdatePhase.Downloading,
+                            AvailableVersion = status.Version ?? _updateSnapshot.AvailableVersion,
+                            DownloadBytesReceived = p.BytesReceived,
+                            DownloadTotalBytes = p.TotalBytes,
+                            DownloadPercent = Math.Clamp(p.Percent, 0, 100)
+                        };
+                        RefreshUpdateUi();
+                    });
+                    try
+                    {
+                        status = await TestDownloadUpdatesAsync(progress, Life);
+                    }
+                    finally
+                    {
+                        downloadFinished = true;
+                    }
+                    _updateSnapshot = SnapshotFromStatus(_updateSnapshot, status, IsUpdateBlockedByGameUi());
+                }
+                else
+                {
+                    // Production download progress and Verifying/ReadyToRestart transitions are driven
+                    // atomically by LauncherUpdater.StateChanged; avoid out-of-order Progress<T> posts.
+                    status = await LauncherUpdater.DownloadAsync((IProgress<UpdateDownloadProgress>?)null, Life);
+                    _updateSnapshot = LauncherUpdater.Snapshot;
+                }
+                RefreshUpdateUi();
             }
-            if(auto&&_update.State==UpdateState.Ready)
-            {Notify(Loc.T("UpdateReadyRestartFromSettingsToInstall"));_settings.Content=Icon("circle-arrow-up",20,"Signal");}
+
+            if (auto && EffectiveUpdatePhase() is UpdatePhase.ReadyToRestart or UpdatePhase.WaitingForGame)
+            {
+                string targetTag = FormatVersionTag(_updateSnapshot.AvailableVersion);
+                Notify(EffectiveUpdatePhase() == UpdatePhase.WaitingForGame && targetTag.Length > 0
+                    ? Loc.F("UpdateWaitingGameHeadline", targetTag)
+                    : Loc.T("UpdateReadyRestartFromSettingsToInstall"));
+            }
         }
-        finally{_checking=false;_progressText=null;if(_page==Page.Settings&&!_shutting)SettingsPage();}
+        catch (OperationCanceledException) when (_shutting) { }
+        catch (Exception ex) when (!_shutting)
+        {
+            _updateSnapshot = _updateSnapshot with
+            {
+                Phase = UpdatePhase.Failed,
+                FailureKind = UpdateFailureKind.Unknown,
+                LastError = Friendly.Error(ex)
+            };
+        }
+        finally
+        {
+            _checking = false;
+            if (!_shutting) RefreshUpdateUi();
+        }
     }
+
+    private static UpdateSnapshot SnapshotFromStatus(UpdateSnapshot previous, UpdateStatus status, bool gameRunning) => status.State switch
+    {
+        UpdateState.Unconfigured => previous with { Phase = UpdatePhase.Idle, FailureKind = UpdateFailureKind.Unconfigured, LastError = status.Message },
+        UpdateState.Current => previous with
+        {
+            Phase = UpdatePhase.UpToDate,
+            CurrentVersion = string.IsNullOrWhiteSpace(status.Version) ? previous.CurrentVersion : status.Version,
+            AvailableVersion = null,
+            DownloadBytesReceived = 0,
+            DownloadTotalBytes = 0,
+            DownloadPercent = 0,
+            FailureKind = UpdateFailureKind.None,
+            LastError = ""
+        },
+        UpdateState.Available => previous with
+        {
+            Phase = UpdatePhase.Available,
+            AvailableVersion = status.Version ?? previous.AvailableVersion,
+            FailureKind = UpdateFailureKind.None,
+            LastError = "",
+            JustUpdatedVersion = null
+        },
+        UpdateState.Ready => previous with
+        {
+            Phase = gameRunning ? UpdatePhase.WaitingForGame : UpdatePhase.ReadyToRestart,
+            AvailableVersion = status.Version ?? previous.AvailableVersion,
+            DownloadPercent = 100,
+            FailureKind = gameRunning ? UpdateFailureKind.GameRunning : UpdateFailureKind.None,
+            LastError = "",
+            JustUpdatedVersion = null
+        },
+        _ => previous with
+        {
+            Phase = UpdatePhase.Failed,
+            FailureKind = UpdateFailureKind.Unknown,
+            LastError = status.Message
+        }
+    };
 }

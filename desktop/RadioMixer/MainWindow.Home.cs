@@ -328,10 +328,16 @@ public partial class MainWindow
         OpenList(mix,true);
     }
 
+    private const int MaxDjShownHistory = 300;
+    private const int MaxDjUsedPlaylists = 48;
+    private readonly List<Track> _djShownHistory = [];
+    private readonly List<string> _djUsedPlaylists = [];
+    private int _djMoodDeckSeed = System.Security.Cryptography.RandomNumberGenerator.GetInt32(1, int.MaxValue);
+
     private string[] DjMoodQueries()
     {
         var configured=Store.Config["mood_queries"] as System.Text.Json.Nodes.JsonArray;
-        return DjProgramme.Block(configured?.Select(x=>x?.ToString()??"")??[],Store.Prefs.DjRotation);
+        return DjProgramme.ShuffledBlock(configured?.Select(x=>x?.ToString()??"")??[],Store.Prefs.DjRotation,_djMoodDeckSeed);
     }
 
     private long[] DjSeedTrackIds()
@@ -350,6 +356,7 @@ public partial class MainWindow
     private bool CanRecommend=>_api.CanSearchCatalog && !Store.InvalidConfig && (!Store.RequiresProfile || _api.SignedIn);
     private int ChangeProfile(bool clearTidalCache=false)
     {
+        EndSidebarDrag();
         // Stop the previous library immediately. A Google logout must not
         // unlink the saved provider account or leave its sync worker running.
         if(_spotifyConnecting || _tidalConnecting)EndDialog();
@@ -370,6 +377,9 @@ public partial class MainWindow
         _mixRequest=null;
         _djMixFailed=false;
         _djMixTracks=[];
+        _djShownHistory.Clear();
+        _djUsedPlaylists.Clear();
+        _djMoodDeckSeed=System.Security.Cryptography.RandomNumberGenerator.GetInt32(1,int.MaxValue);
         _homeLibraryKey=null;
         _stationsRenderKey=null;
         _prewarmFailCooldownUntil.Clear();
@@ -419,13 +429,15 @@ public partial class MainWindow
         {
             var moods=DjMoodQueries();
             int turn=Store.Prefs.DjRotation;
-            var pool=await DjProgramme.FetchAsync(api,moods,DjSeedTrackIds(),turn,token);
+            var recentPlaylists=_djUsedPlaylists.ToArray();
+            var pickedPlaylists=new List<string>(4);
+            var pool=await DjProgramme.FetchAsync(api,moods,DjSeedTrackIds(),turn,token,recentPlaylists,pickedPlaylists);
             request.Token.ThrowIfCancellationRequested();
             if(_mixRequest!=request || !ReferenceEquals(_api,api))return;
             ObserveCatalogTracks(pool.SelectMany(batch=>batch));
             foreach(var batch in pool)batch.RemoveAll(t=>!IsTrackAvailable(t));
-            var recent=Store.History.Take(25).ToArray();
-            var previous=_djMixTracks.Take(60).ToArray();
+            var recent=Store.History.Take(100).ToArray();
+            var previous=_djMixTracks.Concat(_djShownHistory).DistinctBy(t=>t.Id).Take(MaxDjShownHistory).ToArray();
             var chosen=await Task.Run(()=>DjProgramme.Sequence(pool,recent,previous),request.Token);
             if(_mixRequest!=request || !ReferenceEquals(_api,api) || _shutting)return;
             // Keep the new programme in the normal local preferences. A second
@@ -433,6 +445,17 @@ public partial class MainWindow
             Store.Prefs.DjRotation=turn is <0 or >=1_000_000?0:turn+1;
             if(!_isolated)SaveSoon();
             if(chosen.Count==0){_djMixFailed=true;return;}
+            foreach(var pid in pickedPlaylists)
+            {
+                _djUsedPlaylists.RemoveAll(x=>string.Equals(x,pid,StringComparison.OrdinalIgnoreCase));
+                _djUsedPlaylists.Add(pid);
+                while(_djUsedPlaylists.Count>MaxDjUsedPlaylists)_djUsedPlaylists.RemoveAt(0);
+            }
+            var shownIds=chosen.Select(t=>t.Id).ToHashSet();
+            _djShownHistory.RemoveAll(t=>shownIds.Contains(t.Id));
+            _djShownHistory.InsertRange(0,chosen);
+            if(_djShownHistory.Count>MaxDjShownHistory)
+                _djShownHistory.RemoveRange(MaxDjShownHistory,_djShownHistory.Count-MaxDjShownHistory);
             _djMixTracks=chosen;
             foreach(var t in chosen)Store.Tracks[t.Id]=t;
         }

@@ -35,6 +35,7 @@ internal sealed class UpdateStage
     internal string Manifest => Path.Combine(Folder, Release.Manifest);
     internal string Transaction => Path.Combine(Folder, "transaction.json");
     internal string Failed => Path.Combine(Folder, "failed");
+    internal string PostUpdateMarker => Path.Combine(Folder, "post-update");
     internal bool HasAppBackup => IsFile(OldApp);
     internal bool HasBackup => IsFile(OldApp) || IsFile(OldAttest) || IsFile(OldPlugin) || IsFile(OldPersonal) ||
         IsFile(OldInjector) || IsFile(OldLoader) || IsFile(Transaction);
@@ -105,6 +106,90 @@ internal sealed class UpdateStage
         Delete(NewPersonal);
         Delete(NewInjector);
         Delete(NewLoader);
+    }
+
+    internal void CleanupStaleTempFiles()
+    {
+        try
+        {
+            if (!Directory.Exists(Folder)) return;
+            CheckPath(Folder, directory: true);
+            foreach (string entry in Directory.EnumerateFiles(Folder))
+            {
+                string ext = Path.GetExtension(entry);
+                if (!ext.Equals(".tmp", StringComparison.OrdinalIgnoreCase) &&
+                    !ext.Equals(".part", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                try { Delete(entry); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException) { }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException) { }
+    }
+
+    internal void MarkPostUpdateCleanupPending(string? updatedVersion = null)
+    {
+        try
+        {
+            if (HasBackup || IsFile(Failed)) return;
+            Directory.CreateDirectory(Folder);
+            CheckPath(Folder, directory: true);
+            string payload = IsCanonicalVersion(updatedVersion) ? updatedVersion! + "\n" : "1\n";
+            string temp = Path.Combine(Folder, $".post-{Guid.NewGuid():N}.tmp");
+            try
+            {
+                using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    stream.Write(Encoding.ASCII.GetBytes(payload));
+                    stream.Flush(flushToDisk: true);
+                }
+                IsFile(PostUpdateMarker);
+                File.Move(temp, PostUpdateMarker, overwrite: true);
+            }
+            catch
+            {
+                Delete(temp);
+                throw;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException) { }
+    }
+
+    private static bool IsCanonicalVersion(string? value) =>
+        !string.IsNullOrWhiteSpace(value) &&
+        Version.TryParse(value, out var parsed) &&
+        parsed.Revision >= 0 &&
+        string.Equals(parsed.ToString(4), value, StringComparison.Ordinal);
+
+    internal bool ConsumePostUpdateMarker() => ConsumePostUpdateMarker(out _);
+
+    internal bool ConsumePostUpdateMarker(out string? updatedVersion)
+    {
+        updatedVersion = null;
+        try
+        {
+            if (HasBackup || IsFile(Failed) || !IsFile(PostUpdateMarker)) return false;
+            try
+            {
+                using var stream = Open(PostUpdateMarker);
+                if (stream.Length is > 0 and <= 64)
+                {
+                    byte[] raw = new byte[stream.Length];
+                    stream.ReadExactly(raw);
+                    string text = Encoding.ASCII.GetString(raw).Trim();
+                    if (IsCanonicalVersion(text))
+                        updatedVersion = text;
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException) { }
+            Delete(PostUpdateMarker);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            updatedVersion = null;
+            return false;
+        }
     }
 
     private static bool MatchesInstalled(string path, Artifact artifact)
@@ -603,5 +688,7 @@ internal sealed class UpdateStage
 
         DeleteBackupsAndTransaction();
         DiscardPending();
+        CleanupStaleTempFiles();
+        MarkPostUpdateCleanupPending(release.Version);
     }
 }

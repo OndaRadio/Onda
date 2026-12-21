@@ -42,9 +42,23 @@ public partial class MainWindow
 
     private int PlaylistPinOrder(Mix mix)=>Store.Prefs.PlaylistPins.Count>0 &&
         PlaylistPinKey(mix) is {} key && Store.Prefs.PlaylistPins.TryGetValue(key,out int rank)
-        ? rank : int.MaxValue;
+        ? Math.Clamp(rank,0,int.MaxValue-1) : int.MaxValue;
 
-    private bool IsPlaylistPinned(Mix mix)=>PlaylistPinOrder(mix)!=int.MaxValue;
+    private bool IsPlaylistPinned(Mix mix)=>Store.Prefs.PlaylistPins.Count>0 &&
+        PlaylistPinKey(mix) is {} key && Store.Prefs.PlaylistPins.ContainsKey(key);
+
+    private (int Group,int Rank) SidebarPlaylistPosition(Mix mix)
+    {
+        if(mix.Kind is ListKind.Favorites or ListKind.SpotifyFavorites)return (0,0);
+        var prefs=Store.Prefs;
+        if((prefs.PlaylistPins.Count>0 || prefs.SidebarPlaylistOrder.Count>0) && PlaylistPinKey(mix) is {} key)
+        {
+            if(prefs.PlaylistPins.TryGetValue(key,out int pin))return (1,Math.Clamp(pin,0,int.MaxValue-1));
+            if(prefs.SidebarPlaylistOrder.TryGetValue(key,out int rank))return (2,Math.Clamp(rank,0,int.MaxValue-1));
+        }
+        // LINQ's stable sort preserves provider order until the first move.
+        return (2,int.MaxValue);
+    }
 
     // Both views already enumerate library members. Revalidate on click so
     // drawing many rows never scans the entire library for each button.
@@ -75,12 +89,78 @@ public partial class MainWindow
     private void TogglePlaylistPin(Mix mix)
     {
         if(PinnablePlaylistKey(mix) is not {} key)return;
-        var previous=Store.Prefs.PlaylistPins;
-        bool pin=!previous.ContainsKey(key);
+        var rawPrevious=Store.Prefs.PlaylistPins;
+        bool pin=!rawPrevious.ContainsKey(key);
+        var previous=Workspace.SanitizePlaylistOrder(rawPrevious);
         var updated=new Dictionary<string,int>(StringComparer.Ordinal);
         if(pin)updated.Add(key,0);
         foreach(var entry in previous.OrderBy(pair=>pair.Value))
             if(entry.Key!=key)updated.Add(entry.Key,updated.Count);
+        var preserve=pin?new HashSet<string>(StringComparer.Ordinal){key}:null;
+        SavePlaylistOrder(updated,pins:true,revealTop:pin,preserveKeys:preserve);
+    }
+
+    private void ReorderSidebarPlaylists(Mix source,Mix destination)
+    {
+        if(PinnablePlaylistKey(source) is not {} from || PinnablePlaylistKey(destination) is not {} to ||
+            from==to || IsPlaylistPinned(source)!=IsPlaylistPinned(destination))return;
+
+        bool pinned=IsPlaylistPinned(source);
+        var previous=pinned?Store.Prefs.PlaylistPins:Store.Prefs.SidebarPlaylistOrder;
+        var updated=Workspace.SanitizePlaylistOrder(previous);
+        var activeKeys=new HashSet<string>(StringComparer.Ordinal);
+        // Record the original slots even for rows hidden by a filter or pin.
+        // Unpinning can then return a playlist to its regular position.
+        if(!pinned)
+        {
+            foreach(var mix in SidebarPlaylists())
+            {
+                if(PlaylistPinKey(mix) is {} key && Workspace.IsValidPlaylistOrderKey(key))
+                {
+                    activeKeys.Add(key);
+                    updated.TryAdd(key,updated.Count);
+                }
+            }
+        }
+        else
+        {
+            foreach(var key in _railItems.Select(PlaylistPinKey).OfType<string>())
+            {
+                if(Store.Prefs.PlaylistPins.ContainsKey(key) && Workspace.IsValidPlaylistOrderKey(key))
+                {
+                    activeKeys.Add(key);
+                    updated.TryAdd(key,updated.Count);
+                }
+            }
+        }
+
+        // Permute only the visible slots. Other accounts and filtered-out
+        // playlists retain their ranks, including when titles are identical.
+        var keys=_railItems.Select(PlaylistPinKey).OfType<string>()
+            .Where(key=>Store.Prefs.PlaylistPins.ContainsKey(key)==pinned).ToList();
+        int first=keys.IndexOf(from),last=keys.IndexOf(to);
+        if(first<0 || last<0 || keys.Any(key=>!updated.ContainsKey(key)))return;
+        int step=first<last?1:-1;
+        int slot=updated[from];
+        for(int i=first;i!=last;i+=step)
+        {
+            string next=keys[i+step];
+            (updated[next],slot)=(slot,updated[next]);
+        }
+        updated[from]=slot;
+        SavePlaylistOrder(updated,pinned,preserveKeys:activeKeys);
+    }
+
+    private void SavePlaylistOrder(Dictionary<string,int> updated,bool pins,bool revealTop=false,IReadOnlySet<string>? preserveKeys=null)
+    {
+        var clean=Workspace.SanitizePlaylistOrder(updated,preserveKeys);
+        var prefs=Store.Prefs;
+        var previous=pins?prefs.PlaylistPins:prefs.SidebarPlaylistOrder;
+        void SetOrder(Dictionary<string,int> order)
+        {
+            if(pins)prefs.PlaylistPins=order;
+            else prefs.SidebarPlaylistOrder=order;
+        }
 
         // A queued preferences write must not replace the new order with an
         // older snapshot. Leave the prior order intact if persistence fails.
@@ -88,19 +168,19 @@ public partial class MainWindow
         {
             lock(_prefsPersistGate)
             {
-                Store.Prefs.PlaylistPins=updated;
+                SetOrder(clean);
                 Store.SavePreferences();
                 _prefsSaveGen++;
             }
         }
         catch(Exception ex)
         {
-            Store.Prefs.PlaylistPins=previous;
+            SetOrder(previous);
             Notify(Friendly.Error(ex));
             return;
         }
 
-        if(pin)RailScroll.ScrollToTop();
+        if(revealTop)RailScroll.ScrollToTop();
         RefreshSidebar();
         if(_page==Page.Library)LibraryPage();
     }
