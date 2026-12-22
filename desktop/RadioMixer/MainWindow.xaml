@@ -50,6 +50,34 @@
                          Width="{Binding ViewportWidth, RelativeSource={RelativeSource AncestorType=ScrollViewer}, Mode=OneWay}"/>
         </DataTemplate>
         <DataTemplate x:Key="SearchResultTemplate"><ui:SearchResultRow/></DataTemplate>
+        <DataTemplate x:Key="FolderPlaylistTemplate">
+            <Grid Height="48" Margin="6,0,12,0" ToolTip="{Binding Title}" AutomationProperties.Name="{Binding Title}">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="34"/>
+                    <ColumnDefinition/>
+                    <ColumnDefinition Width="20"/>
+                </Grid.ColumnDefinitions>
+                <ui:AlbumArt Cover="{Binding Cover}" Width="34" Height="34" Radius="3"/>
+                <StackPanel Grid.Column="1" Margin="11,0,10,0" VerticalAlignment="Center">
+                    <TextBlock Text="{Binding Title}" FontWeight="SemiBold" FontSize="13.5" TextTrimming="CharacterEllipsis"/>
+                    <TextBlock Text="{Binding Detail}" Foreground="{StaticResource Muted}" FontSize="12"
+                               TextTrimming="CharacterEllipsis" Margin="0,2,0,0"/>
+                </StackPanel>
+                <Border Grid.Column="2" x:Name="Box" Width="18" Height="18" CornerRadius="5"
+                        BorderBrush="{StaticResource Muted}" BorderThickness="1">
+                    <Path x:Name="Tick" Visibility="Hidden" Stroke="#111111" StrokeThickness="2"
+                          StrokeLineJoin="Round" HorizontalAlignment="Center" VerticalAlignment="Center"
+                          Data="M0,4 L4,8 11,0"/>
+                </Border>
+            </Grid>
+            <DataTemplate.Triggers>
+                <DataTrigger Binding="{Binding IsSelected, RelativeSource={RelativeSource AncestorType=ListBoxItem}}" Value="True">
+                    <Setter TargetName="Box" Property="Background" Value="{StaticResource Signal}"/>
+                    <Setter TargetName="Box" Property="BorderBrush" Value="{StaticResource Signal}"/>
+                    <Setter TargetName="Tick" Property="Visibility" Value="Visible"/>
+                </DataTrigger>
+            </DataTemplate.Triggers>
+        </DataTemplate>
         <DataTemplate x:Key="SkippedSongTemplate">
             <Grid Height="52" Margin="0,0,8,0" ToolTip="{Binding Description}" AutomationProperties.Name="{Binding Description}">
                 <Grid.ColumnDefinitions>
@@ -243,7 +271,7 @@
                         <RowDefinition x:Name="ShelfHeading" Height="48"/>
                         <RowDefinition x:Name="ShelfHeight" Height="190"/>
                         <RowDefinition x:Name="HomeGap" Height="30"/>
-                        <RowDefinition x:Name="HeroBand" Height="90"/>
+                        <RowDefinition x:Name="HeroBand" Height="0"/>
                         <RowDefinition Height="*"/>
                     </Grid.RowDefinitions>
                     <Grid.ColumnDefinitions>
@@ -257,7 +285,7 @@
                         <StackPanel x:Name="ShelfNav" Grid.Column="1" HorizontalAlignment="Right" VerticalAlignment="Top" Orientation="Horizontal"/>
                     </Grid>
                     <Grid Grid.Row="1" Grid.ColumnSpan="3" x:Name="Shelf"/>
-                    <Grid x:Name="Hero" Grid.Row="3">
+                    <Grid x:Name="Hero" Grid.Row="3" Visibility="Collapsed">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>

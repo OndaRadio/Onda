@@ -21,7 +21,7 @@ public partial class MainWindow
                 $"tidal:{profile}:{tidal}:{mix.Id.ToLowerInvariant()}",
             ListKind.Personal when !TidalLinked && !SpotifyLinked && _api.Personal && profile.Length>0 =>
                 $"personal:{profile}:{mix.Id.ToLowerInvariant()}",
-            ListKind.Mixer when !TidalLinked && !SpotifyLinked && profile.Length>0 =>
+            ListKind.Mixer when (!TidalLinked && !SpotifyLinked || AppleMusicSourceOf(mix.Id)!=null) && profile.Length>0 =>
                 $"onda:{profile}:{mix.Id}",
             _=>null
         };
@@ -100,12 +100,25 @@ public partial class MainWindow
         SavePlaylistOrder(updated,pins:true,revealTop:pin,preserveKeys:preserve);
     }
 
-    private void ReorderSidebarPlaylists(Mix source,Mix destination)
+    private void ReorderSidebarPlaylists(Mix source,Mix destination,bool after,string? fromFolder,string? toFolder)
     {
         if(PinnablePlaylistKey(source) is not {} from || PinnablePlaylistKey(destination) is not {} to ||
             from==to || IsPlaylistPinned(source)!=IsPlaylistPinned(destination))return;
 
         bool pinned=IsPlaylistPinned(source);
+        List<PlaylistFolder>? folders=null;
+        string? folderOwner=null;
+        PlaylistFolder? oldFolderObj=null;
+        PlaylistFolder? newFolderObj=null;
+        if(fromFolder!=toFolder)
+        {
+            if(pinned || PlaylistFolderOwner() is not {} owner ||
+               toFolder!=null && CurrentPlaylistFolder(toFolder)==null)return;
+            folderOwner=owner;
+            oldFolderObj=fromFolder!=null ? CurrentPlaylistFolder(fromFolder) : null;
+            newFolderObj=toFolder!=null ? CurrentPlaylistFolder(toFolder) : null;
+            folders=PlaylistFolder.Move(Store.Prefs.PlaylistFolders,owner,new HashSet<string>{from},toFolder);
+        }
         var previous=pinned?Store.Prefs.PlaylistPins:Store.Prefs.SidebarPlaylistOrder;
         var updated=Workspace.SanitizePlaylistOrder(previous);
         var activeKeys=new HashSet<string>(StringComparer.Ordinal);
@@ -134,54 +147,27 @@ public partial class MainWindow
             }
         }
 
-        // Permute only the visible slots. Other accounts and filtered-out
-        // playlists retain their ranks, including when titles are identical.
-        var keys=_railItems.Select(PlaylistPinKey).OfType<string>()
-            .Where(key=>Store.Prefs.PlaylistPins.ContainsKey(key)==pinned).ToList();
-        int first=keys.IndexOf(from),last=keys.IndexOf(to);
-        if(first<0 || last<0 || keys.Any(key=>!updated.ContainsKey(key)))return;
-        int step=first<last?1:-1;
-        int slot=updated[from];
-        for(int i=first;i!=last;i+=step)
-        {
-            string next=keys[i+step];
-            (updated[next],slot)=(slot,updated[next]);
-        }
-        updated[from]=slot;
-        SavePlaylistOrder(updated,pinned,preserveKeys:activeKeys);
+        // Permute just the destination group's visible slots plus the source.
+        // Other folders, filtered-out playlists and other accounts stay put.
+        var keys=_railRows.Where(row=>row.Folder?.Id==toFolder)
+            .Select(row=>row.Playlist).OfType<Mix>().Select(PlaylistPinKey).OfType<string>()
+            .Where(key=>key!=from && Store.Prefs.PlaylistPins.ContainsKey(key)==pinned).ToList();
+        int target=keys.IndexOf(to);
+        if(target<0 || !updated.ContainsKey(from) || keys.Any(key=>!updated.ContainsKey(key)))return;
+        keys.Insert(target+(after?1:0),from);
+        var slots=keys.Select(key=>updated[key]).Order().ToArray();
+        for(int i=0;i<keys.Count;i++)updated[keys[i]]=slots[i];
+        if(SavePlaylistOrder(updated,pinned,preserveKeys:activeKeys,folders:folders) && fromFolder!=toFolder && folderOwner!=null)
+            PushFolderMembershipChange(folderOwner,fromFolder,oldFolderObj?.Source,toFolder,newFolderObj?.Source,[from]);
     }
 
-    private void SavePlaylistOrder(Dictionary<string,int> updated,bool pins,bool revealTop=false,IReadOnlySet<string>? preserveKeys=null)
+    private bool SavePlaylistOrder(Dictionary<string,int> updated,bool pins,bool revealTop=false,
+        IReadOnlySet<string>? preserveKeys=null,List<PlaylistFolder>? folders=null)
     {
         var clean=Workspace.SanitizePlaylistOrder(updated,preserveKeys);
-        var prefs=Store.Prefs;
-        var previous=pins?prefs.PlaylistPins:prefs.SidebarPlaylistOrder;
-        void SetOrder(Dictionary<string,int> order)
-        {
-            if(pins)prefs.PlaylistPins=order;
-            else prefs.SidebarPlaylistOrder=order;
-        }
-
-        // A queued preferences write must not replace the new order with an
-        // older snapshot. Leave the prior order intact if persistence fails.
-        try
-        {
-            lock(_prefsPersistGate)
-            {
-                SetOrder(clean);
-                Store.SavePreferences();
-                _prefsSaveGen++;
-            }
-        }
-        catch(Exception ex)
-        {
-            SetOrder(previous);
-            Notify(Friendly.Error(ex));
-            return;
-        }
-
+        if(!SaveSidebarPreferences(folders,pins?clean:null,pins?null:clean))return false;
         if(revealTop)RailScroll.ScrollToTop();
-        RefreshSidebar();
         if(_page==Page.Library)LibraryPage();
+        return true;
     }
 }

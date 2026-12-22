@@ -29,7 +29,8 @@ internal static class BrowserLogin
         "spotify.com",
         "www.spotify.com",
         "open.spotify.com",
-        "accounts.spotify.com"
+        "accounts.spotify.com",
+        "music.apple.com"
     };
     internal static string Url64(byte[] input)=>Convert.ToBase64String(input).TrimEnd('=').Replace('+','-').Replace('/','_');
     private static string NewNonce()=>Url64(RandomNumberGenerator.GetBytes(32));
@@ -212,15 +213,21 @@ internal static class BrowserLogin
                     await Reply(stream,200,html,timeout.Token,cspNonce,isSitePage:true); continue;
                 }
                 var fetchSite=inc.Headers.GetValueOrDefault("sec-fetch-site");
-                if(inc.Method!="POST" || inc.Headers.GetValueOrDefault("origin")!="http://"+host ||
+                if(inc.Method!="POST" || !string.Equals(inc.Headers.GetValueOrDefault("origin"),"http://"+host,StringComparison.OrdinalIgnoreCase) ||
                    (fetchSite!=null && !fetchSite.Equals("same-origin",StringComparison.OrdinalIgnoreCase)) ||
                    !FixedEquals(inc.Headers.GetValueOrDefault("x-radio-mixer"),csrfToken) || !ValidAssertion(inc.Body,oidcNonce,clientId))
                 {await Reply(stream,400,"",timeout.Token); continue;}
                 T session;
                 try {session=await exchange(inc.Body,timeout.Token).ConfigureAwait(false);}
-                catch
+                catch(Exception ex)
                 {
-                    if(!timeout.IsCancellationRequested)await Reply(stream,502,"",timeout.Token);
+                    if(!timeout.IsCancellationRequested)
+                    {
+                        string detail=ex is HumanError he && !string.IsNullOrWhiteSpace(he.Message)
+                            ? JsonSerializer.Serialize(new{message=he.Message})
+                            : "";
+                        await Reply(stream,502,detail,timeout.Token,contentType:detail.Length>0?"application/json; charset=utf-8":null);
+                    }
                     throw;
                 }
                 await Reply(stream,200,"ok",timeout.Token);
@@ -260,7 +267,9 @@ internal static class BrowserLogin
     }
     private static async Task<Incoming?> Read(NetworkStream stream,string authority,CancellationToken cancel)
     {
-        byte[] buf = new byte[24576];
+        const int maxHeaderBytes = 16384;
+        const int maxBodyBytes = 16000;
+        byte[] buf = new byte[maxHeaderBytes + maxBodyBytes + 4096];
         try
         {
             using var guard=CancellationTokenSource.CreateLinkedTokenSource(cancel);
@@ -268,7 +277,8 @@ internal static class BrowserLogin
             int end=-1, used=0;
             while(end<0)
             {
-                var bytes=await stream.ReadAsync(buf.AsMemory(used,8192-used),guard.Token).ConfigureAwait(false);
+                if(used>=maxHeaderBytes) return null;
+                var bytes=await stream.ReadAsync(buf.AsMemory(used,maxHeaderBytes-used),guard.Token).ConfigureAwait(false);
                 if(bytes<=0) return null;
                 used+=bytes;end=buf.AsSpan(0,used).IndexOf("\r\n\r\n"u8);
             }
@@ -281,8 +291,8 @@ internal static class BrowserLogin
                 var kv=header.Split(':',2);
                 if(kv.Length!=2 || !headers.TryAdd(kv[0].Trim(),kv[1].Trim()))return null;
             }
-            if(headers.GetValueOrDefault("host")!=authority || headers.ContainsKey("transfer-encoding"))return null;
-            if(!int.TryParse(headers.GetValueOrDefault("content-length","0"),out int bodySize) || bodySize is <0 or >16000)return null;
+            if(!string.Equals(headers.GetValueOrDefault("host"),authority,StringComparison.OrdinalIgnoreCase) || headers.ContainsKey("transfer-encoding"))return null;
+            if(!int.TryParse(headers.GetValueOrDefault("content-length","0"),out int bodySize) || bodySize is <0 or >maxBodyBytes)return null;
             int missing=end+4+bodySize-used;
             if(missing>0) await stream.ReadExactlyAsync(buf.AsMemory(used,missing),guard.Token).ConfigureAwait(false);
             return new Incoming(first[0],first[1],headers,Encoding.UTF8.GetString(buf,end+4,bodySize));
@@ -290,14 +300,15 @@ internal static class BrowserLogin
         catch (Exception e) when(e is IOException or SocketException or OperationCanceledException){return null;}
         finally { CryptographicOperations.ZeroMemory(buf); }
     }
-    private static async Task Reply(NetworkStream stream,int code,string text,CancellationToken ct,string? cspNonce=null,bool isSitePage=false)
+    private static async Task Reply(NetworkStream stream,int code,string text,CancellationToken ct,string? cspNonce=null,bool isSitePage=false,string? contentType=null)
     {
         string csp = isSitePage && cspNonce != null
             ? $"default-src 'none'; script-src 'nonce-{cspNonce}' https://accounts.google.com/gsi/client; style-src 'nonce-{cspNonce}' https://accounts.google.com/gsi/style; frame-src https://accounts.google.com; connect-src 'self' https://accounts.google.com; img-src https://*.googleusercontent.com https://accounts.google.com data:; frame-ancestors 'none'; base-uri 'none'"
             : cspNonce != null
                 ? $"default-src 'none'; style-src 'nonce-{cspNonce}'; img-src data:; frame-ancestors 'none'; base-uri 'none'"
                 : "default-src 'none'; frame-ancestors 'none'; base-uri 'none'";
-        string response=$"HTTP/1.1 {code} {(code==200?"OK":"Failed")}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {Encoding.UTF8.GetByteCount(text)}\r\nCache-Control: no-store\r\nPragma: no-cache\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: {csp}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n{text}";
+        string mime = contentType ?? "text/html; charset=utf-8";
+        string response=$"HTTP/1.1 {code} {(code==200?"OK":"Failed")}\r\nContent-Type: {mime}\r\nContent-Length: {Encoding.UTF8.GetByteCount(text)}\r\nCache-Control: no-store\r\nPragma: no-cache\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: {csp}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n{text}";
         try { await stream.WriteAsync(Encoding.UTF8.GetBytes(response),ct).ConfigureAwait(false); }
         catch(IOException) { }
     }
@@ -353,7 +364,7 @@ internal static class BrowserLogin
             function unavailable() {
               show("error", {{Js("BrowserUnavailableTitle")}}, {{Js("BrowserUnavailable")}});
             }
-            const loading = setTimeout(unavailable, 20000);
+            const loading = setTimeout(unavailable, 30000);
             async function approve({credential}) {
               if (panel.dataset.view !== "signin") return;
               show("waiting", {{Js("BrowserWaitingTitle")}}, {{Js("BrowserChecking")}});
@@ -363,7 +374,14 @@ internal static class BrowserLogin
                   body: credential, cache: "no-store"
                 });
                 if (r.ok) show("done", {{Js("BrowserConnected")}}, {{Js("BrowserReturn")}});
-                else show("error", {{Js("BrowserUnavailableTitle")}}, {{Js("BrowserUnconfirmed")}});
+                else {
+                  let detail = "";
+                  try {
+                    const data = await r.json();
+                    if (data && typeof data.message === "string" && data.message.trim()) detail = data.message.trim();
+                  } catch {}
+                  show("error", {{Js("BrowserUnavailableTitle")}}, detail || {{Js("BrowserUnconfirmed")}});
+                }
               } catch {
                 show("expired", {{Js("BrowserExpiredTitle")}}, {{Js("BrowserExpired")}});
               }

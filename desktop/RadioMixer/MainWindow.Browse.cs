@@ -188,6 +188,12 @@ public partial class MainWindow
             RefreshHistoryButtons();
         }
         _term=SearchBox.Text.Trim();_searchPage=0;
+        if(Format.TryParseAppleMusicPlaylistUrl(_term,out var amSf,out var amPid,out _))
+        {
+            ClearTerm();
+            OpenList(new Mix(AppleMusicListId(amSf,amPid),Loc.T("AppleMusicPlaylist"),"",0,[],ListKind.AppleMusicPlaylist));
+            return;
+        }
         if(MixerApi.PublicPlaylistId(_term,out _) && _searchType!="Playlist")
         {
             _searchType="Playlist";
@@ -246,12 +252,15 @@ public partial class MainWindow
             CollectionArt(item,40).Put(info).HorizontalAlignment=HorizontalAlignment.Left;
             var provider=item.Kind switch
             {
-                ListKind.Mixer=>"ONDA",ListKind.Personal=>"TIDAL",
+                ListKind.Mixer=>AppleMusicSourceOf(item.Id)!=null?"Apple Music · ONDA":"ONDA",
+                ListKind.Personal=>AppleMusicLinkOf(item)!=null?"Apple Music · TIDAL":"TIDAL",
                 ListKind.Favorites=>Loc.T("TidalFavoritesHeader"),ListKind.PublicPlaylist=>Loc.T("TidalPlaylist"),
-                ListKind.SpotifyFavorites or ListKind.SpotifyPlaylist=>"Spotify",
+                ListKind.SpotifyFavorites=>"Spotify",
+                ListKind.SpotifyPlaylist=>AppleMusicLinkOf(item)!=null?"Apple Music · Spotify":"Spotify",
+                ListKind.AppleMusicPlaylist=>"Apple Music",
                 ListKind.Album=>item.Description,_=>""
             };
-            string duration=item.Tracks.Count>=item.Total?PlaylistTime(item.Tracks.Where(IsTrackAvailable).ToList()):"";
+            string duration=PlaylistDisplayDuration(item);
             var detail=string.Join("  ·  ",new[]{provider,Format.Count(DisplayTrackCount(item)),duration}.Where(s=>s.Length>0));
             string title=PlaylistLabel(item);
             var caption=Text(detail,12,"Muted").Tip(detail);
@@ -305,6 +314,10 @@ public partial class MainWindow
         {
             IconButton("refresh-cw",Loc.T("RefreshSpotifyLibrary"),()=>Run(()=>RefreshSpotifyCompanion(forceRefresh:true,userTriggered:true))).Spaced(0,0,9).Put(buttons);
             ActionButton(Loc.T("NewSpotifyPlaylist"),()=>NewSpotifyPlaylist(null),"plus",TidalLinked?"Input":"Text").Put(buttons);
+        }
+        if((TidalLinked || SpotifyLinked) && SupportsLibraryImport && _api.SignedIn && !WaitingForLibrary)
+        {
+            ActionButton(Loc.T("ImportUrl"),ImportDialog,"import").Spaced(9,0,0).Put(buttons);
         }
         if(!TidalLinked && !SpotifyLinked && SupportsLibraryImport && _api.SignedIn && !WaitingForLibrary)
         {
@@ -528,6 +541,11 @@ public partial class MainWindow
         if(list.Kind is ListKind.SpotifyFavorites or ListKind.SpotifyPlaylist)
         {
             ShowSpotifyPlaylist(list,refresh,autoPlay,forceRefresh);
+            return;
+        }
+        if(list.Kind==ListKind.AppleMusicPlaylist)
+        {
+            ShowAppleMusicPlaylist(list,refresh,autoPlay,forceRefresh);
             return;
         }
         CheckListOwner();
@@ -763,9 +781,11 @@ public partial class MainWindow
             else _missing=true;
         }
 
-        public string Describe(bool partial,string? label=null)
+        public string Describe(bool partial,string? label=null,long knownDurationSeconds=0)
         {
-            string duration=PlaylistTimeTotal(_seconds,partial||_missing);
+            string duration=(partial || _missing) && knownDurationSeconds>0
+                ? PlaylistTimeTotal(knownDurationSeconds,partial:false)
+                : PlaylistTimeTotal(_seconds,partial||_missing);
             return (label??Format.Count(Count))+(duration.Length>0?"  ·  "+duration:"");
         }
     }
@@ -849,10 +869,27 @@ public partial class MainWindow
             }
             IconButton("refresh-cw",Loc.T("RefreshFromSpotify"),()=>ShowPlaylist(m,true,false,true),17,35,"Text").Spaced(0,0,4).Put(actions);
         }
+        else if(m.Kind==ListKind.AppleMusicPlaylist && TrySplitAppleMusicListId(m.Id,out var amSf,out var amPid))
+        {
+            string amUrl=$"https://music.apple.com/{amSf}/playlist/{amPid}";
+            if(GameIntegrationEnabled && _api.SignedIn)
+            {
+                if(FindMirroredAppleMusicMixerId(amSf,amPid) is {} amStation && OnWheel(amStation))
+                    Secondary(Loc.T("ManageRadio"),"radio",StationCommand(()=>Navigate(Page.Stations)));
+                else Secondary(Loc.T("AddToRadio"),"radio",StationCommand(()=>MirrorAppleMusicToRadio(amSf,amPid,amUrl)));
+            }
+            IconButton("refresh-cw",Loc.T("SyncFromAppleMusic"),()=>ShowPlaylist(m,true,false,true),17,35,"Text").Spaced(0,0,4).Put(actions);
+        }
         else if(GameIntegrationEnabled && m.Kind==ListKind.PublicPlaylist && _api.SignedIn && _api.CanSearchCatalog)
             RadioAction();
         else if(CanUseStation(m)&&!OnWheel(m.Id))
             Secondary(Loc.T("AddToRadio"),"radio",StationCommand(()=>AddStation(m)));
+        else if(GameIntegrationEnabled && m.Kind==ListKind.Mixer && AppleMusicSourceOf(m.Id)!=null && OnWheel(m.Id))
+            Secondary(Loc.T("ManageRadio"),"radio",StationCommand(()=>Navigate(Page.Stations)));
+        if(m.Kind==ListKind.Mixer && AppleMusicSourceOf(m.Id) is {} amMixerSrc)
+            IconButton("refresh-cw",Loc.T("SyncFromAppleMusic"),()=>Run(()=>PollLinkedAppleMusicStationAsync(m.Id,amMixerSrc,Life,force:true)),17,35,"Text").Spaced(0,0,4).Put(actions);
+        else if(m.Kind is ListKind.Personal or ListKind.SpotifyPlaylist && AppleMusicLinkOf(m)!=null)
+            IconButton("refresh-cw",Loc.T("SyncFromAppleMusic"),()=>SyncAppleMusicAccountLinkNow(m),17,35,"Text").Spaced(0,0,4).Put(actions);
         void RadioAction()
         {
             if(RadioIdFor(m) is {} station && OnWheel(station))
@@ -943,7 +980,7 @@ public partial class MainWindow
         void Describe(string? progress=null)
         {
             var suffix=m.Kind==ListKind.Radio?Loc.T("DynamicMixSuffix"):"";
-            summary.Text=totals.Describe(partial,progress)+suffix;
+            summary.Text=totals.Describe(partial,progress,m.DurationSeconds)+suffix;
             summary.ToolTip=summary.Text;
             filtered.Visibility=input.Text.Trim().Length==0?Visibility.Collapsed:Visibility.Visible;
             matches.Text=found.Describe(partial);

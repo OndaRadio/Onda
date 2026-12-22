@@ -230,7 +230,17 @@ internal sealed partial class Catalog
                 local = new Guid(SHA256.HashData(Encoding.UTF8.GetBytes(id)).AsSpan(0, 16));
             int trackCount = attrs.Number("numberOfTrackItems");
             int count = trackCount > 0 ? trackCount : attrs.Number("numberOfItems");
-            return new(local.ToString("D"), name, Cover(row), Math.Max(0, count), Label(attrs.Text("description")));
+            int duration = 0;
+            string rawDur = attrs.Text("duration");
+            if (rawDur.Length > 1 && rawDur[0] == 'P')
+            {
+                try { duration = (int)Math.Clamp(XmlConvert.ToTimeSpan(rawDur).TotalSeconds, 0, 86_400_000); }
+                catch (Exception ex) when (ex is FormatException or OverflowException) { }
+            }
+            return new(local.ToString("D"), name, Cover(row), Math.Max(0, count), Label(attrs.Text("description")))
+            {
+                Duration = duration
+            };
         }
         public Playlist? Album(JsonElement entry)
         {
@@ -241,7 +251,17 @@ internal sealed partial class Catalog
             if (title.Length == 0) return null;
             string artists = string.Join(", ", Related(row, "artists", "artists").Select(Resolve)
                 .Select(x => Label(x.Get("attributes").Text("name"))).Where(x => x.Length != 0).Distinct().Take(8));
-            return new(entry.Id().ToString(), title, Cover(row), Math.Max(0, attrs.Number("numberOfItems")), Label(artists));
+            int duration = 0;
+            string rawDur = attrs.Text("duration");
+            if (rawDur.Length > 1 && rawDur[0] == 'P')
+            {
+                try { duration = (int)Math.Clamp(XmlConvert.ToTimeSpan(rawDur).TotalSeconds, 0, 86_400_000); }
+                catch (Exception ex) when (ex is FormatException or OverflowException) { }
+            }
+            return new(entry.Id().ToString(), title, Cover(row), Math.Max(0, attrs.Number("numberOfItems")), Label(artists))
+            {
+                Duration = duration
+            };
         }
         public TrackInfo? Song(JsonElement entry)
         {

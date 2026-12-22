@@ -154,7 +154,7 @@ internal sealed partial class LocalApi(string secret, PersonalAccount account, C
             path.StartsWith("/personal/stations/", StringComparison.Ordinal));
         if (account.LibraryOnly && !radioRequest && path is not ("/personal/login" or "/personal/logout" or "/personal/status" or
             "/personal/search-consent" or "/personal/write-consent" or "/personal/cancel-consent" or "/personal/favorites" or
-            "/personal/favorite-ids" or "/personal/playlists" or "/search/" or "/info/" or "/album/" or "/playlist/") &&
+            "/personal/favorite-ids" or "/personal/playlists" or "/personal/folders" or "/search/" or "/info/" or "/album/" or "/playlist/") &&
             !path.StartsWith("/personal/playlists/", StringComparison.Ordinal) &&
             !path.StartsWith("/personal/favorites/", StringComparison.Ordinal))
             throw new LocalFailure(403, "library_only");
@@ -237,6 +237,44 @@ internal sealed partial class LocalApi(string secret, PersonalAccount account, C
                         return await catalog.DeletePlaylist(rest, token);
                 }
             }
+            if (path == "/personal/folders" && method == "POST")
+            {
+                using var opCts = CancellationTokenSource.CreateLinkedTokenSource(token, account.Lifetime);
+                opCts.CancelAfter(TimeSpan.FromSeconds(28));
+                var body = await ReadBody();
+                return await catalog.CreateFolder(body.Text("name"), opCts.Token);
+            }
+            if (path == "/personal/folders/move" && method == "POST")
+            {
+                using var opCts = CancellationTokenSource.CreateLinkedTokenSource(token, account.Lifetime);
+                opCts.CancelAfter(TimeSpan.FromSeconds(28));
+                var body = await ReadBody();
+                string[] ids = body.Get("playlistIds").Rows()
+                    .Select(x => x.Text())
+                    .Where(x => x.Length > 0)
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .Take(201)
+                    .ToArray();
+                if (ids.Length > 200) throw new LocalFailure(400, "batch_too_large");
+                return await catalog.MoveFolderItems(body.Text("folderId"), ids, opCts.Token);
+            }
+            const string folderPrefix = "/personal/folders/";
+            if (path.StartsWith(folderPrefix, StringComparison.Ordinal))
+            {
+                string rest = path[folderPrefix.Length..];
+                if (rest.Length > 0 && !rest.Contains('/') && !rest.Equals("move", StringComparison.OrdinalIgnoreCase))
+                {
+                    using var opCts = CancellationTokenSource.CreateLinkedTokenSource(token, account.Lifetime);
+                    opCts.CancelAfter(TimeSpan.FromSeconds(28));
+                    if (method == "PATCH")
+                    {
+                        var body = await ReadBody();
+                        return await catalog.RenameFolder(rest, body.Text("name"), opCts.Token);
+                    }
+                    if (method == "DELETE")
+                        return await catalog.DeleteFolder(rest, opCts.Token);
+                }
+            }
             if (method != "POST") throw new LocalFailure(405, "method_not_allowed");
             const string stations = "/personal/stations/";
             const string prepare = "/prepare";
@@ -289,6 +327,7 @@ internal sealed partial class LocalApi(string secret, PersonalAccount account, C
         {
             case "/personal/status": return account.Status();
             case "/personal/playlists": return await catalog.Library(offset, limit, token, refresh);
+            case "/personal/folders": return await catalog.Folders(token, refresh);
             case "/personal/favorites": return await catalog.Favorites(offset, limit, token, refresh);
             case "/personal/favorite-ids":
                 return await catalog.FavoriteIds(q.ContainsKey("cursor") ? Query("cursor") : null, Number("pages", 8, 1, 12), token, refresh);

@@ -22,6 +22,12 @@ public partial class MainWindow
     private void StationSourceAction(List<(string,string,Action)> items,string id)
     {
         if(!GameIntegrationEnabled)return;
+        if(AppleMusicSourceOf(id) is {} amSrc)
+        {
+            items.Add(("refresh-cw",Loc.T("SyncFromAppleMusic"),()=>Run(()=>PollLinkedAppleMusicStationAsync(id,amSrc,Life,force:true))));
+            items.Add(("external-link",Loc.T("OpenInAppleMusic"),()=>Safe(()=>OpenValidatedAppleMusicUrl(amSrc.Url))));
+            return;
+        }
         if(LinkedPlaylist(id) is {} linked && RadioIdFor(linked)==id)
         {
             bool spotify=linked.Kind is ListKind.SpotifyFavorites or ListKind.SpotifyPlaylist;

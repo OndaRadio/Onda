@@ -18,8 +18,8 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _save=new(){Interval=TimeSpan.FromMilliseconds(480)};
     private readonly DispatcherTimer _saveTidalCache=new(){Interval=TimeSpan.FromMilliseconds(1500)};
     private readonly DispatcherTimer _saveSpotifyCache=new(){Interval=TimeSpan.FromMilliseconds(1500)};
-    private readonly DispatcherTimer _tidalSync=new(){Interval=TimeSpan.FromSeconds(10)};
-    private readonly DispatcherTimer _spotifySync=new(){Interval=TimeSpan.FromSeconds(3.5)};
+    private readonly DispatcherTimer _tidalSync=new(){Interval=TimeSpan.FromSeconds(2.5)};
+    private readonly DispatcherTimer _spotifySync=new(){Interval=TimeSpan.FromSeconds(2.5)};
     private readonly RadioLink _link;
     private readonly PersonalHost _personal;
     private MixerApi _api;
@@ -30,7 +30,7 @@ public partial class MainWindow : Window
     private readonly Dictionary<Page,(TextBlock title,Border under)> _tabs=[];
     private Page _page=Page.Home;
     private Page _return=Page.Home;
-    private bool _ready,_shutting,_signingIn,_restoringProfile;
+    private bool _ready,_shutting,_closingAfterFolderFlush,_signingIn,_restoringProfile;
     private int _profileRevision;
     private Button _settings=null!;
     private CancellationTokenSource? _dialogTask;
@@ -270,20 +270,64 @@ public partial class MainWindow : Window
         if(GameIntegrationEnabled)await LoadStationDetails(revision,GameIntegrationToken);
         await FillMissingArt(revision);
     }
+    private readonly HashSet<string> _stationDetailsInFlight=new(StringComparer.Ordinal);
+
+    private bool StationNeedsDetails(string id)
+    {
+        if(!Format.MixerId(id))return false;
+        if(!_stationData.TryGetValue(id,out var cur))return true;
+        return cur.Total>0 && cur.Tracks.Count<cur.Total;
+    }
+
     private async Task LoadStationDetails(int revision,CancellationToken token)
     {
-        foreach(var s in Store.Stations.Concat(Store.Prefs.DisabledStations).ToList())
+        if(_api.Personal || _api.UsesV2 || !_api.SignedIn || _shutting)return;
+        var api=_api;
+        var pending=Store.Stations.Concat(Store.Prefs.DisabledStations)
+            .Select(s=>s.Id)
+            .Distinct(StringComparer.Ordinal)
+            .Where(id=>StationNeedsDetails(id) && !_playlistWrites.Contains((api,id)) && !_stationDetailsInFlight.Contains(id))
+            .ToList();
+        if(pending.Count==0)return;
+        foreach(var id in pending)_stationDetailsInFlight.Add(id);
+
+        using var gate=new SemaphoreSlim(4,4);
+        bool anyLoaded=false;
+        var tasks=pending.Select(async id=>
         {
-            if(token.IsCancellationRequested || _shutting||revision!=_profileRevision)return;
-            if(_api.Personal || _stationData.ContainsKey(s.Id))continue;
+            bool entered=false;
             try
             {
-                var data=await _api.MixerList(s.Id,token);
-                if(token.IsCancellationRequested || _shutting||revision!=_profileRevision)return;
-                if(!OnWheel(s.Id) || _stationData.ContainsKey(s.Id) || _playlistWrites.Contains((_api,s.Id)))continue;
-                CacheMix(data); ShowStations(); ShowShelf();
-            } catch(OperationCanceledException) when(token.IsCancellationRequested){return;}
-            catch(HttpRequestException){ }
+                await gate.WaitAsync(token);
+                entered=true;
+                if(token.IsCancellationRequested || _shutting || revision!=_profileRevision || !ReferenceEquals(api,_api))return;
+                if(!OnWheel(id) || !StationNeedsDetails(id) || _playlistWrites.Contains((api,id)))return;
+                var data=await api.MixerList(id,token);
+                if(token.IsCancellationRequested || _shutting || revision!=_profileRevision || !ReferenceEquals(api,_api))return;
+                if(!OnWheel(id) || _playlistWrites.Contains((api,id)))return;
+                CacheMix(data);
+                if(Store.Stations.Any(s=>s.Id==data.Id))Store.Snapshot[data.Id]=data;
+                anyLoaded=true;
+                ShowStations();
+                ShowShelf();
+                if(_page==Page.Stations)StationsPage();
+                else if(_page==Page.Library && !SearchBox.IsKeyboardFocused)LibraryPage();
+            }
+            catch(OperationCanceledException) when(token.IsCancellationRequested){}
+            catch(Exception ex) when(ex is HttpRequestException or HumanError or System.Text.Json.JsonException or IOException){}
+            finally
+            {
+                if(entered)gate.Release();
+                _stationDetailsInFlight.Remove(id);
+            }
+        }).ToList();
+
+        try { await Task.WhenAll(tasks); }
+        catch(OperationCanceledException) when(token.IsCancellationRequested){}
+        if(anyLoaded && !token.IsCancellationRequested && !_shutting && revision==_profileRevision)
+        {
+            if(_page==Page.Stations)StationsPage();
+            else if(_page==Page.Library && !SearchBox.IsKeyboardFocused)LibraryPage();
         }
     }
     private bool _fillingArt;
@@ -377,7 +421,7 @@ public partial class MainWindow : Window
             if(!Store.Stations.Any(s=>s.Id==m.Id) && !Store.IsStationDisabled(m.Id))continue;
             if(m.Tracks.Count==0 && _stationData.TryGetValue(m.Id,out var old) && old.Tracks.Count==m.Total &&
                 (m.Revision.Length==0 || m.Revision==old.Revision))
-                _stationData[m.Id]=m with{Tracks=old.Tracks};
+                _stationData[m.Id]=m with{Tracks=old.Tracks,DurationSeconds=m.DurationSeconds>0?m.DurationSeconds:old.DurationSeconds};
             else
             {
                 _stationData[m.Id]=m;
@@ -388,6 +432,9 @@ public partial class MainWindow : Window
         if(_page==Page.Library)LibraryPage();
         if(_page==Page.Stations)StationsPage();
         OnLibraryLoaded();
+        if(GameIntegrationEnabled && !api.Personal && !api.UsesV2 &&
+           Store.Stations.Concat(Store.Prefs.DisabledStations).Any(s=>StationNeedsDetails(s.Id)))
+            Run(()=>LoadStationDetails(revision,GameIntegrationToken),true);
     }
     private void CacheMix(Mix m)
     {
@@ -417,6 +464,14 @@ public partial class MainWindow : Window
     private void ClosingApp(object? sender, CancelEventArgs args)
     {
         if(_shutting)return;
+        if(!_closingAfterFolderFlush && HasPendingRemoteFolderWrites)
+        {
+            _closingAfterFolderFlush=true;
+            args.Cancel=true;
+            _clock.Stop();_poll.Stop();_tidalSync.Stop();_spotifySync.Stop();
+            _=FinishClosingAfterFolderFlushAsync();
+            return;
+        }
         _shutting=true;
         DisposeUpdaterState();
         _discordPresence?.Dispose();
@@ -429,35 +484,28 @@ public partial class MainWindow : Window
         _gameIntegration?.Dispose();
         _link.Updated-=OnRadio;_link.Unavailable-=GameUnavailable; _link.Dispose();
         _connector.Dispose();
-        _player.Dispose();_api.Dispose();_personal.Dispose();
+        _player.Dispose();_api.Dispose();_personal.Dispose();_appleMusic.Dispose();
         lock(_prefsPersistGate)
         {
             _prefsSaveGen++;
             if(!_isolated)try{Store.SavePreferences();}catch(Exception e)when(e is IOException or UnauthorizedAccessException){}
         }
     }
+    private async Task FinishClosingAfterFolderFlushAsync()
+    {
+        try
+        {
+            await Task.WhenAny(FlushRemoteFolderWritesAsync(),Task.Delay(3000));
+        }
+        catch(Exception){}
+        if(!_shutting)
+            try{Close();}catch(InvalidOperationException){}
+    }
     private void PersistPreferencesAsync()
     {
         _save.Stop();
         if(_shutting)return;
-        byte[] bytes;
-        try
-        {
-            Store.SanitizePreferenceBounds();
-            bytes=System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(Store.Prefs,Workspace.Json);
-        }
-        catch(Exception ex){if(!_shutting)Notify(Friendly.Error(ex));return;}
-        long gen;
-        lock(_prefsPersistGate)gen=++_prefsSaveGen;
-        string target=Store.PrefsFile;
-        _=Task.Run(()=>{
-            lock(_prefsPersistGate)
-            {
-                if(gen!=_prefsSaveGen)return;
-                try{Workspace.AtomicWrite(target,bytes);}
-                catch(Exception ex)when(ex is IOException or UnauthorizedAccessException){}
-            }
-        });
+        Store.SavePreferencesAsync(ex=>{if(!_shutting)Notify(Friendly.Error(ex));});
     }
     private void SaveSoon(){_save.Stop();_save.Start();}
     private void AddNav(string caption,Page page)

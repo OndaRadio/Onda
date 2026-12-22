@@ -31,6 +31,7 @@ public partial class MainWindow
     private bool _spotifyLoading;
     private bool _spotifyHydrating;
     private bool _spotifyLikedSyncBusy;
+    private bool _spotifyRootlistSyncBusy;
     private bool _spotifyPlaylistSyncBusy;
     private bool _pendingSpotifyLikedSync;
     private bool _pendingSpotifyRootlistSync;
@@ -308,7 +309,7 @@ public partial class MainWindow
             _pendingSpotifyLikedSync = false;
             Run(() => SyncSpotifyLikedDeltaAsync(fromDealer: true), true);
         }
-        if (_pendingSpotifyRootlistSync && !_spotifyPlaylistSyncBusy && !_spotifyLoading)
+        if (_pendingSpotifyRootlistSync && !_spotifyRootlistSyncBusy && !_spotifyLoading)
         {
             _pendingSpotifyRootlistSync = false;
             Run(() => SyncSpotifyRootlistAsync(fromDealer: true), true);
@@ -347,6 +348,7 @@ public partial class MainWindow
         _spotifySession = session;
         _spotifySession.SessionExpired += OnSpotifySessionExpired;
         _spotifyClient = new SpotifyClient(session);
+        ++_spotifyRevision;
         _spotifySessionActive = true;
         if (cache != null) ApplySpotifyCache(cache);
         ReconcileLinkedStationsIfReady();
@@ -445,6 +447,7 @@ public partial class MainWindow
         _spotifyLoading = false;
         _spotifyHydrating = false;
         _spotifyLikedSyncBusy = false;
+        _spotifyRootlistSyncBusy = false;
         _spotifyPlaylistSyncBusy = false;
         _pendingSpotifyLikedSync = false;
         _pendingSpotifyRootlistSync = false;
@@ -461,6 +464,7 @@ public partial class MainWindow
         _lastSpotifyLikedSyncUtc = DateTimeOffset.MinValue;
         _lastSpotifyPlaylistsSyncUtc = DateTimeOffset.MinValue;
         _lastSpotifyDealerPushUtc = DateTimeOffset.MinValue;
+        ResetRemoteFolderSyncGuards("spotify");
         _spotifyPlaylistWrites.Clear();
         _spotifyPlaylistRefreshInFlight.Clear();
         _pendingSpotifyPlaylistIds.Clear();
@@ -667,11 +671,15 @@ public partial class MainWindow
         int total = rawTracks != null && (_spotifyHydratedIds.Contains(info.Id) || rawTracks.Count > 0)
             ? displayTracks.Count
             : Math.Max(info.Length, displayTracks.Count);
+        long durationSec = rawTracks != null && displayTracks.Count > 0 && (_spotifyHydratedIds.Contains(info.Id) || displayTracks.Count >= total)
+            ? displayTracks.Where(IsTrackAvailable).Sum(t => Math.Max(0L, t.Seconds))
+            : 0;
         return new Mix(info.Id, info.Name, cover, total, displayTracks, ListKind.SpotifyPlaylist, info.Description, covers)
         {
             Owned = info.CanEditItems,
             Revision = info.Revision,
-            Curator = info.OwnerUsername
+            Curator = info.OwnerUsername,
+            DurationSeconds = durationSec
         };
     }
 
@@ -880,10 +888,12 @@ public partial class MainWindow
             await client.GetProfileAsync(Life, forceRefresh: forceRefresh);
             if (_shutting || rev != _spotifyRevision || refreshSeq != _spotifyRefreshSeq || !ReferenceEquals(client, _spotifyClient)) return;
 
-            var playlists = await client.GetUserPlaylistsAsync(Life);
+            long folderVer = CurrentRemoteFolderMutationVersion("spotify");
+            var (playlists, remoteFolders) = await client.GetUserPlaylistsWithFoldersAsync(Life);
             if (_shutting || rev != _spotifyRevision || refreshSeq != _spotifyRefreshSeq || !ReferenceEquals(client, _spotifyClient)) return;
 
             MergeSpotifyPlaylists(playlists, forceRefresh);
+            ApplyRemotePlaylistFoldersWithFence("spotify", remoteFolders, folderVer);
             var now = DateTimeOffset.UtcNow;
             _lastSpotifySyncUtc = now;
             _lastSpotifyPlaylistsSyncUtc = now;
@@ -1049,23 +1059,28 @@ public partial class MainWindow
         _spotifyHydrating = true;
         try
         {
-            // Step 1: Hydrate Liked Songs so heart indicators work everywhere immediately.
-            if (!ct.IsCancellationRequested && (forceRefresh || !_spotifyFavoritesHydrated))
+            // Hydrate Liked Songs and pending playlists concurrently (bounded concurrency 3)
+            // so playlist durations and track lists appear 3-4x faster without waiting on Liked Songs first.
+            async Task HydrateLikedAsync()
             {
+                if (ct.IsCancellationRequested || (!forceRefresh && _spotifyFavoritesHydrated)) return;
                 int likedVer = _spotifyLikedMutationVersion;
-                var (liked, syncToken) = await client.GetLikedSongsAsync(ct);
-                if (ct.IsCancellationRequested || _shutting || rev != _spotifyRevision || !ReferenceEquals(client, _spotifyClient)) return;
-                if (_spotifyLikedWriteCount > 0 || likedVer != _spotifyLikedMutationVersion)
-                    _pendingSpotifyLikedSync = true;
-                else
-                    ApplySpotifyLikedSongs(liked, syncToken);
-                DrainPendingSpotifyDealerWork(rev);
+                try
+                {
+                    var (liked, syncToken) = await client.GetLikedSongsAsync(ct);
+                    if (ct.IsCancellationRequested || _shutting || rev != _spotifyRevision || !ReferenceEquals(client, _spotifyClient)) return;
+                    if (_spotifyLikedWriteCount > 0 || likedVer != _spotifyLikedMutationVersion)
+                        _pendingSpotifyLikedSync = true;
+                    else
+                        ApplySpotifyLikedSongs(liked, syncToken);
+                    DrainPendingSpotifyDealerWork(rev);
+                }
+                catch (SpotifyAuthException ex) when (ex.RequiresReauth) { OnSpotifySessionExpired(); }
+                catch (OperationCanceledException) { }
+                catch (Exception ex) { System.Diagnostics.Debug.WriteLine("ONDA Spotify hydrate liked: " + ex.GetType().Name); }
             }
+            Task likedTask = HydrateLikedAsync();
 
-            if (userTriggered && !ct.IsCancellationRequested && !_shutting && rev == _spotifyRevision && ReferenceEquals(client, _spotifyClient))
-                Notify(Loc.T("SpotifyLibraryUpdated"));
-
-            // Step 2: Hydrate playlists that changed or have not been cached yet (active playlist, then linked Radio stations, then smaller first).
             string? openId = _page == Page.Playlist && _activeList is { Kind: ListKind.SpotifyPlaylist } openPl ? openPl.Id : null;
             var pending = _spotifyPlaylists
                 .Where(p => forceRefresh || !_spotifyHydratedIds.Contains(p.Id))
@@ -1074,36 +1089,44 @@ public partial class MainWindow
                 .ThenBy(p => p.Length <= 0 ? 0 : p.Length)
                 .ToList();
 
-            foreach (var pl in pending)
+            using var playlistGate = new SemaphoreSlim(3, 3);
+            var playlistTasks = pending.Select(async pl =>
             {
-                if (ct.IsCancellationRequested || _shutting || rev != _spotifyRevision || !ReferenceEquals(client, _spotifyClient)) return;
-                if (!forceRefresh && _spotifyHydratedIds.Contains(pl.Id)) continue;
-                if (_spotifyPlaylistWrites.Contains(pl.Id) || !_spotifyPlaylistRefreshInFlight.Add(pl.Id)) continue;
-                bool hydrated = false;
-                int mutVer = _spotifyPlaylistMutationVersions.GetValueOrDefault(pl.Id);
+                bool entered = false;
                 try
                 {
-                    var knownMeta = forceRefresh ? null : BuildKnownSpotifyMetadataMap(pl.Id);
-                    var (info, rawTracks) = await client.GetPlaylistTracksAsync(pl.Id, knownMeta, ct);
+                    await playlistGate.WaitAsync(ct);
+                    entered = true;
                     if (ct.IsCancellationRequested || _shutting || rev != _spotifyRevision || !ReferenceEquals(client, _spotifyClient)) return;
-                    // A newer library snapshot may have removed this playlist
-                    // while its tracks were in flight. Never follow it again.
-                    if (info.Id != pl.Id || !_spotifyPlaylists.Any(p => p.Id == pl.Id)) continue;
-                    if (_spotifyPlaylistWrites.Contains(pl.Id) || mutVer != _spotifyPlaylistMutationVersions.GetValueOrDefault(pl.Id))
+                    if (!forceRefresh && _spotifyHydratedIds.Contains(pl.Id)) return;
+                    if (_spotifyPlaylistWrites.Contains(pl.Id) || !_spotifyPlaylistRefreshInFlight.Add(pl.Id)) return;
+                    int mutVer = _spotifyPlaylistMutationVersions.GetValueOrDefault(pl.Id);
+                    try
                     {
-                        _pendingSpotifyPlaylistIds.Add(pl.Id);
-                        continue;
+                        var knownMeta = forceRefresh ? null : BuildKnownSpotifyMetadataMap(pl.Id);
+                        var (info, rawTracks) = await client.GetPlaylistTracksAsync(pl.Id, knownMeta, ct);
+                        if (ct.IsCancellationRequested || _shutting || rev != _spotifyRevision || !ReferenceEquals(client, _spotifyClient)) return;
+                        // A newer library snapshot may have removed this playlist
+                        // while its tracks were in flight. Never follow it again.
+                        if (info.Id != pl.Id || !_spotifyPlaylists.Any(p => p.Id == pl.Id)) return;
+                        if (_spotifyPlaylistWrites.Contains(pl.Id) || mutVer != _spotifyPlaylistMutationVersions.GetValueOrDefault(pl.Id))
+                        {
+                            _pendingSpotifyPlaylistIds.Add(pl.Id);
+                            return;
+                        }
+                        ApplyHydratedSpotifyPlaylist(info, rawTracks, updateOpenView: true);
                     }
-                    ApplyHydratedSpotifyPlaylist(info, rawTracks, updateOpenView: true);
-                    hydrated = true;
+                    catch (SpotifyAuthException ex) when (ex.RequiresReauth) { OnSpotifySessionExpired(); }
+                    catch (OperationCanceledException) { }
+                    catch (Exception ex) { System.Diagnostics.Debug.WriteLine("ONDA Spotify hydrate playlist: " + ex.GetType().Name); }
+                    finally { if (rev == _spotifyRevision && ReferenceEquals(client, _spotifyClient)) _spotifyPlaylistRefreshInFlight.Remove(pl.Id); }
                 }
-                catch (SpotifyAuthException ex) when (ex.RequiresReauth) { OnSpotifySessionExpired(); return; }
-                catch (OperationCanceledException) { return; }
-                catch (Exception ex) { System.Diagnostics.Debug.WriteLine("ONDA Spotify hydrate playlist: " + ex.GetType().Name); }
-                finally { if (rev == _spotifyRevision && ReferenceEquals(client, _spotifyClient)) _spotifyPlaylistRefreshInFlight.Remove(pl.Id); }
-                if (hydrated)
-                    await Task.Delay(140, ct);
-            }
+                finally { if (entered) playlistGate.Release(); }
+            }).ToList();
+
+            await Task.WhenAll(playlistTasks.Append(likedTask));
+            if (userTriggered && !ct.IsCancellationRequested && !_shutting && rev == _spotifyRevision && ReferenceEquals(client, _spotifyClient))
+                Notify(Loc.T("SpotifyLibraryUpdated"));
             if (!ct.IsCancellationRequested && !_shutting && rev == _spotifyRevision && ReferenceEquals(client, _spotifyClient))
                 ReconcileLinkedStationsIfReady();
         }
@@ -1151,6 +1174,7 @@ public partial class MainWindow
         SaveSpotifyCacheSoon();
 
         if (_page == Page.Library && !SearchBox.IsKeyboardFocused) LibraryPage();
+        else if (GameIntegrationEnabled && _page == Page.Stations) StationsPage();
         else if (_page == Page.Playlist && _activeList is { Kind: ListKind.SpotifyFavorites } && _readingPlaylist == null)
         {
             _activeList = CurrentSpotifyFavoritesMix();
@@ -1206,6 +1230,8 @@ public partial class MainWindow
 
         if (changed && _page == Page.Library && !SearchBox.IsKeyboardFocused)
             LibraryPage();
+        else if (changed && GameIntegrationEnabled && _page == Page.Stations)
+            StationsPage();
         if (updateOpenView && _page == Page.Playlist && _activeList is { Kind: ListKind.SpotifyPlaylist } open &&
             open.Id == updated.Id && _readingPlaylist == null)
         {
@@ -1457,30 +1483,50 @@ public partial class MainWindow
         if (!SpotifyLinked || _shutting || _spotifyConnecting) return;
         if (_spotifyClient is not {} client) return;
 
-        if (_spotifyLoading || _spotifyPlaylistSyncBusy)
+        if (_spotifyLoading || _spotifyRootlistSyncBusy)
         {
             if (fromDealer) _pendingSpotifyRootlistSync = true;
             return;
         }
-        if (!fromDealer && _spotifyHydrating) return;
 
         int rev = _spotifyRevision;
-        _spotifyPlaylistSyncBusy = true;
+        _spotifyRootlistSyncBusy = true;
         var started = _spotifyUtcNow();
         _lastSpotifyPlaylistsSyncUtc = started;
         _lastSpotifySyncUtc = started;
+        bool shouldHydrate = false;
         try
         {
-            var freshLists = await client.GetUserPlaylistsAsync(Life);
+            long folderVer = CurrentRemoteFolderMutationVersion("spotify");
+            var (freshLists, remoteFolders) = await client.GetUserPlaylistsWithFoldersAsync(Life);
             if (_shutting || rev != _spotifyRevision || !ReferenceEquals(client, _spotifyClient)) return;
 
             bool changed = MergeSpotifyPlaylists(freshLists, forceRefresh: false);
-            if (changed)
+            bool foldersChanged = ApplyRemotePlaylistFoldersWithFence("spotify", remoteFolders, folderVer);
+            if (changed || foldersChanged)
             {
                 SaveSpotifyCacheSoon();
                 if (_page == Page.Library && !SearchBox.IsKeyboardFocused) LibraryPage();
                 else if (GameIntegrationEnabled && _page == Page.Stations) StationsPage();
             }
+            shouldHydrate = !_spotifyPlaylistSyncBusy && (fromDealer || !_spotifyHydrating);
+        }
+        catch (SpotifyAuthException ex) when (ex.RequiresReauth) { OnSpotifySessionExpired(); return; }
+        catch (OperationCanceledException) { return; }
+        catch (Exception ex) { System.Diagnostics.Debug.WriteLine("ONDA Spotify playlist live sync: " + ex.GetType().Name); return; }
+        finally
+        {
+            if (rev == _spotifyRevision && ReferenceEquals(client, _spotifyClient))
+            {
+                _spotifyRootlistSyncBusy = false;
+                DrainPendingSpotifyDealerWork(rev);
+            }
+        }
+
+        if (!shouldHydrate || _shutting || rev != _spotifyRevision || !ReferenceEquals(client, _spotifyClient)) return;
+        _spotifyPlaylistSyncBusy = true;
+        try
+        {
 
             string? openId = _page == Page.Playlist && _activeList is { Kind: ListKind.SpotifyPlaylist } openPl
                 ? openPl.Id : null;
@@ -1633,8 +1679,8 @@ public partial class MainWindow
             ? (triggeredByActivation ? 2.0 : (visible ? 45.0 : 90.0))
             : (triggeredByActivation ? 1.5 : (visible ? 3.5 : 30.0));
         double playlistInterval = dealerUp
-            ? (triggeredByActivation ? 1.5 : (visible ? 14.0 : 45.0))
-            : (triggeredByActivation ? 1.5 : (visible ? 10.0 : 30.0));
+            ? (triggeredByActivation ? 0.5 : (visible ? 5.0 : 25.0))
+            : (triggeredByActivation ? 0.5 : (visible ? 2.5 : 25.0));
 
         bool likedDue = ignoreCooldown ||
             (!recentDealerPush && (now - _lastSpotifyLikedSyncUtc).TotalSeconds >= likedInterval);
@@ -1647,7 +1693,7 @@ public partial class MainWindow
         Task? likedTask = likedDue && !_spotifyLoading && (!_spotifyHydrating || _spotifyFavoritesHydrated)
             ? SyncSpotifyLikedDeltaAsync(fromDealer: false)
             : null;
-        Task? playlistsTask = playlistsDue && !_spotifyLoading && !_spotifyHydrating
+        Task? playlistsTask = playlistsDue && !_spotifyLoading
             ? SyncSpotifyRootlistAsync(fromDealer: false)
             : null;
 
@@ -3786,7 +3832,7 @@ public partial class MainWindow
         }
     }
 
-    private void StartSpotifyPlaylistImport(string playlistId, Mix? existingMixerList, string? customName)
+    private void StartSpotifyPlaylistImport(string playlistId, Mix? existingMixerList, string? customName, bool autoAddToRadio = false)
     {
         if (!_api.SignedIn) { Account(); return; }
         if (!SpotifyLinked || _spotifyClient is not {} client) { Notify(Loc.T("LinkSpotifyToImport")); return; }
@@ -3859,13 +3905,15 @@ public partial class MainWindow
                 }
 
                 state.Text = Loc.T("Saving");
+                Mix saved;
                 if (destination != null)
                 {
                     int sent = 0;
+                    saved = destination;
                     foreach (var chunk in songs.Chunk(MixerApi.MaxPlaylistWriteBatch))
                     {
                         if (!Valid()) return;
-                        await api.AddTracksBatch(destination.Id, chunk, token);
+                        saved = await api.AddTracksBatch(destination.Id, chunk, token);
                         sent += chunk.Length;
                         if (songs.Count > MixerApi.MaxPlaylistWriteBatch && Valid())
                             state.Text = Loc.F("SyncedOfTracks", sent, songs.Count);
@@ -3873,7 +3921,7 @@ public partial class MainWindow
                 }
                 else
                 {
-                    await api.SaveStationCopy(null, title, songs, token, (sent, total) =>
+                    saved = await api.SaveStationCopy(null, title, songs, token, (sent, total) =>
                     {
                         if (total > MixerApi.MaxPlaylistWriteBatch)
                             Dispatcher.InvokeAsync(() => { if (Valid()) state.Text = Loc.F("SyncedOfTracks", sent, total); });
@@ -3882,6 +3930,8 @@ public partial class MainWindow
 
                 if (!Valid()) return;
                 if (!report.HasSkipped) EndDialog();
+                if (autoAddToRadio && GameIntegrationEnabled && !OnWheel(saved.Id))
+                    AddStation(saved);
                 ShowImportResult(title, report, Loc.F("ImportCompleteFoundSkipped", Format.Count(songs.Count), 0));
                 await RefreshLibrary(_profileRevision);
             }

@@ -176,12 +176,27 @@ public partial class MainWindow
             if(DesktopShuffle)
             {
                 if(_originalOrder.Count==0)_originalOrder=[.._queue];
-                int after=Math.Max(0,_queueIndex+1);
-                _queue=[.._queue.Take(after),..SmartShuffled(_queue.Skip(after),_queue.Take(after))];
+                if(_queueIndex>=_queue.Count-1)
+                {
+                    var current=_queue[_queueIndex];
+                    var remaining=_queue.Where((t,idx)=>idx!=_queueIndex && t.Id!=current.Id).ToList();
+                    if(remaining.Count==0)remaining=_queue.Where((_,idx)=>idx!=_queueIndex).ToList();
+                    if(remaining.Count>0)
+                    {
+                        _queue=[current,..SmartShuffled(remaining,[current],_playbackOrigin)];
+                        _queueIndex=0;
+                    }
+                }
+                else
+                {
+                    int after=Math.Max(0,_queueIndex+1);
+                    _queue=[.._queue.Take(after),..SmartShuffled(_queue.Skip(after),_queue.Take(after),_playbackOrigin)];
+                }
             }
             else RestoreQueueOrder(alignCurrent:true);
             if(_page==Page.Queue)QueuePage();
             RefreshNowPanel();
+            RefreshTaskbarTransport();
         }
         Notify(DesktopShuffle?Loc.T("ShuffleEnabledForUpcomingTracks"):Loc.T("PlaylistOrderRestored"));
     }
@@ -627,7 +642,30 @@ public partial class MainWindow
         int previousIndex=_queueIndex;
         int anchor=wasResolvingSpotify && resolvingIndex>=0 && resolvingIndex<_queue.Count ? resolvingIndex : _queueIndex;
         var next=Math.Clamp(anchor+(dir<0 && RemovedFromSource?0:dir),0,_queue.Count-1);
-        if(next==anchor && dir>0){Notify(Loc.T("YouveReachedTheEndOfTheQueue"));return;}
+        if(next==anchor && dir>0)
+        {
+            if(DesktopShuffle && _queue.Count>1 && anchor>=0 && anchor<_queue.Count && !RemovedFromSource)
+            {
+                if(_originalOrder.Count==0)_originalOrder=[.._queue];
+                var current=_queue[anchor];
+                var candidates=_queue.Where((t,idx)=>idx!=anchor && IsTrackAvailable(t) && t.Id!=current.Id).ToList();
+                if(candidates.Count==0)candidates=_queue.Where((t,idx)=>idx!=anchor && IsTrackAvailable(t)).ToList();
+                if(candidates.Count>0)
+                {
+                    _queue=[current,..SmartShuffled(candidates,[current],_playbackOrigin)];
+                    _queueIndex=1;
+                    if(_page==Page.Queue)QueuePage();
+                    RefreshNowPanel();
+                    RefreshTaskbarTransport();
+                    var wrappedTrack=_queue[1];
+                    if(!wrappedTrack.IsResolved && !string.IsNullOrEmpty(wrappedTrack.SpotifyUri))
+                        ResolveAndOpenDesktopSpotifyTrack(wrappedTrack,null,dir,0);
+                    else StartDesktop(wrappedTrack);
+                    return;
+                }
+            }
+            Notify(Loc.T("YouveReachedTheEndOfTheQueue"));return;
+        }
         _queueIndex=next;
         var nextTrack=_queue[next];
         if(!nextTrack.IsResolved && !string.IsNullOrEmpty(nextTrack.SpotifyUri))

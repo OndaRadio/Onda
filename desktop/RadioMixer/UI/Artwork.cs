@@ -96,7 +96,7 @@ internal static class Covers
     private static bool IsManagedCacheFile(string fileName)
     {
         if(Guid.TryParseExact(fileName.Split('.')[0],"D",out _))return true;
-        if(fileName.Length==23 && fileName.StartsWith("sp_",StringComparison.Ordinal) &&
+        if(fileName.Length==23 && (fileName.StartsWith("sp_",StringComparison.Ordinal) || fileName.StartsWith("am_",StringComparison.Ordinal)) &&
            fileName.EndsWith(".jpg",StringComparison.OrdinalIgnoreCase))
         {
             for(int i=3;i<19;i++)
@@ -119,6 +119,13 @@ internal static class Covers
         {
             id=spUrl;isSpotify=true;
             diskStem="sp_"+Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(spUrl)))[..16].ToLowerInvariant();
+            return true;
+        }
+        var amUrl=Format.AppleMusicCoverUrl(raw);
+        if(amUrl.Length>0)
+        {
+            id=amUrl;isSpotify=true;
+            diskStem="am_"+Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(amUrl)))[..16].ToLowerInvariant();
             return true;
         }
         id="";isSpotify=false;diskStem="";

@@ -212,6 +212,7 @@ public partial class MainWindow
         ListKind.Personal when list.Owned==false=>PreferOnWheel(FindMirroredMixerPlaylistId(list.Id),PublicStationId(list.Id)),
         ListKind.Personal or ListKind.Favorites=>FindMirroredMixerPlaylistId(list.Id),
         ListKind.SpotifyFavorites or ListKind.SpotifyPlaylist=>FindMirroredSpotifyMixerId(list.Id),
+        ListKind.AppleMusicPlaylist when TrySplitAppleMusicListId(list.Id,out var sf,out var pid)=>FindMirroredAppleMusicMixerId(sf,pid),
         _=>null
     };
 
@@ -240,9 +241,35 @@ public partial class MainWindow
     {
         if(!_ready || _shutting || _isolated)return;
         ReconcileLinkedStationsIfReady();
-        if(TidalLinked)Run(()=>SyncTidalExternalChangesAsync(activated),true);
+        if(TidalLinked)
+        {
+            Run(()=>SyncTidalExternalChangesAsync(activated),true);
+            Run(()=>SyncTidalFoldersFastAsync(activated),true);
+        }
         if(activated && SpotifyLinked)Run(()=>SyncSpotifyExternalChangesAsync(true),true);
+        if(_api.SignedIn && !_api.Personal && !_api.UsesV2 && Store.Prefs.AppleMusicAccountLinks.Count>0)
+            Run(()=>PollAppleMusicAccountLinksAsync(activated),true);
         if(GameIntegrationEnabled && _api.SignedIn && !_api.Personal && !_api.UsesV2)Run(()=>PollStationSources(activated),true);
+        else if(!GameIntegrationEnabled && _api.SignedIn && !_api.Personal && !_api.UsesV2 && Store.Prefs.AppleMusicSources.Count>0)
+            Run(()=>PollNonWheelAppleMusicPlaylistsAsync(activated),true);
+    }
+
+    private async Task PollNonWheelAppleMusicPlaylistsAsync(bool activated)
+    {
+        if(_checkingStations || _shutting || _restoringProfile || _dialogTask!=null || !_api.CanSearchCatalog)return;
+        var now=DateTimeOffset.UtcNow;
+        int interval=activated?120:300;
+        var id=Store.Prefs.AppleMusicSources.Keys
+            .Where(key=>OwnRadioList(key) && AppleMusicSourceOf(key)!=null &&
+                !_playlistWrites.Contains((_api,key)) && !_appleMusicSyncInFlight.Contains("station:"+key) &&
+                (now-_stationChecks.GetValueOrDefault(key)).TotalSeconds>=interval)
+            .OrderBy(key=>_stationChecks.GetValueOrDefault(key))
+            .FirstOrDefault();
+        if(id==null || AppleMusicSourceOf(id) is not {} link)return;
+        _stationChecks[id]=now;
+        _checkingStations=true;
+        try{await PollLinkedAppleMusicStationAsync(id,link,Life);}
+        finally{_checkingStations=false;}
     }
 
     // Changes made while listening on the desktop must be reconciled from the
@@ -293,9 +320,10 @@ public partial class MainWindow
         {
             var source=SourceOf(key);
             var spSource=source==null ? SpotifySourceOf(key) : null;
+            var amSource=source==null && spSource==null ? AppleMusicSourceOf(key) : null;
             bool owned=OwnRadioList(key);
             bool repair=source is {IsPublic:false} && _stationRepairs.Contains(key);
-            if(_playlistWrites.Contains((_api,key)) || (source==null && spSource==null && IsRadioCopy(key)))return false;
+            if(_playlistWrites.Contains((_api,key)) || (source==null && spSource==null && amSource==null && IsRadioCopy(key)))return false;
             if(source is {IsPublic:false} && (_tidal is not {UsesV2:false} tidal ||
                _playlistWrites.Contains((tidal,source.PlaylistId)) || LinkedPlaylist(key)==null ||
                (string.Equals(source.PlaylistId,"favorites",StringComparison.OrdinalIgnoreCase) &&
@@ -306,27 +334,38 @@ public partial class MainWindow
                    ? (_spotifyLikedWriteCount!=0 || _spotifyLikedSyncBusy)
                    : (_spotifyPlaylistWrites.Contains(spSource.PlaylistId) || _spotifyPlaylistRefreshInFlight.Contains(spSource.PlaylistId)))))
                 return false;
+            if(amSource!=null && (!_api.CanSearchCatalog || _appleMusicSyncInFlight.Contains("station:"+key)))
+                return false;
             int interval=repair?30
-                : spSource!=null?(activated?120:300)
+                : (spSource!=null || amSource!=null)?(activated?120:300)
                 : source is {IsPublic:false} && string.Equals(source.PlaylistId,"favorites",StringComparison.OrdinalIgnoreCase)?300
                 : owned && source is not {IsPublic:true}?(activated?90:300)
                 : (activated?15:60);
             return (now-_stationChecks.GetValueOrDefault(key)).TotalSeconds>=interval;
         }
-        var id=Store.Stations.Concat(Store.Prefs.DisabledStations).Select(s=>s.Id).Where(Format.MixerId).Where(Due)
+        var id=Store.Stations.Concat(Store.Prefs.DisabledStations).Select(s=>s.Id)
+            .Concat(Store.Prefs.AppleMusicSources.Keys.Where(OwnRadioList))
+            .Distinct(StringComparer.Ordinal).Where(Format.MixerId).Where(Due)
             .OrderByDescending(_stationRepairs.Contains).ThenBy(key=>_stationChecks.GetValueOrDefault(key)).FirstOrDefault();
         if(id==null)return;
         var link=SourceOf(id);
         var spLink=link==null ? SpotifySourceOf(id) : null;
+        var amLink=link==null && spLink==null ? AppleMusicSourceOf(id) : null;
         _stationChecks[id]=now;
         _checkingStations=true;
         var api=_api;
         var profile=(_profileRevision,_tidalRevision,_spotifyRevision);
         bool Valid()=>!token.IsCancellationRequested && !_shutting && ReferenceEquals(api,_api) && api.SignedIn &&
             profile==(_profileRevision,_tidalRevision,_spotifyRevision) &&
-            OnWheel(id) && SourceOf(id)==link && (link!=null || SpotifySourceOf(id)==spLink);
+            (OnWheel(id) || amLink!=null && OwnRadioList(id)) &&
+            SourceOf(id)==link && (link!=null || SpotifySourceOf(id)==spLink && (spLink!=null || AppleMusicSourceOf(id)==amLink));
         try
         {
+            if(amLink!=null)
+            {
+                await PollLinkedAppleMusicStationAsync(id,amLink,token);
+                return;
+            }
             if(spLink!=null)
             {
                 await PollLinkedSpotifyStationAsync(id,spLink,token);
@@ -561,7 +600,8 @@ public partial class MainWindow
             // Neither should ever be silently renamed back during sync.
             bool hasCustomTitle=
                 (Store.Prefs.StationSources.TryGetValue(station,out var ts) && ts is {CustomTitle:true}) ||
-                (Store.Prefs.SpotifySources.TryGetValue(station,out var ss) && ss is {CustomTitle:true});
+                (Store.Prefs.SpotifySources.TryGetValue(station,out var ss) && ss is {CustomTitle:true}) ||
+                (Store.Prefs.AppleMusicSources.TryGetValue(station,out var ams) && ams is {CustomTitle:true});
             bool keepTitle=hasCustomTitle ||
                 FindAllMirroredMixerPlaylistIds("favorites").Contains(station) ||
                 FindAllMirroredSpotifyMixerIds(SpotifyFavoritesId).Contains(station);

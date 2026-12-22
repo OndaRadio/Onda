@@ -154,45 +154,16 @@ public partial class MainWindow
         FitHeading();
     }
 
-    private (bool Compact,string Language)? _clearStyle;
     private void FitHeading()
     {
         double width=Body.ActualWidth-StationGap.Width.Value-StationColumn.Width.Value;
         if(width<=0)return;
-        // Keep the transfer controls accessible. Otherwise the right pane
-        // already shows this song, and a new library has no current song yet.
-        bool show=GameIntegrationEnabled && (_awaitingGame!=null || HeroClearQueue.Visibility==Visibility.Visible) ||
-            NowPanel.Visibility!=Visibility.Visible && (_current!=null || GameIntegrationEnabled && _link.Connected);
-        var height=Body.ActualHeight;
-        Hero.Visibility=show?Visibility.Visible:Visibility.Collapsed;
-        HeroBand.Height=new GridLength(!show?0:height<486 && _current!=null?62:height<520?84:94);
-        MixHeading.Height=new GridLength(!show?40:height<460?38:height<520?43:height<680?52:60);
-        MixHeader.VerticalAlignment=show?VerticalAlignment.Center:VerticalAlignment.Top;
-        MixHeader.Margin=new Thickness(0,!show?-4:height<460?4:8,0,0);
-        if(!show)return;
-        bool narrow=width<710;
-        bool low=HeroBand.Height.Value<80;
-        double art=low?56:narrow?70:HeroBand.Height.Value-6;
-        HeroCover.Width=HeroCover.Height=art;
-        Hero.ColumnDefinitions[1].MaxWidth=470;
-        HeroArtist.Visibility=low?Visibility.Collapsed:Visibility.Visible;
-        HeroData.Margin=new Thickness(narrow?12:17,0,narrow?10:20,0);
-        HeroStatus.MaxWidth=narrow?124:220;
-        HeroStation.Visibility=narrow || low?Visibility.Collapsed:Visibility.Visible;
-        HeroCompactArtist.Visibility=low?Visibility.Visible:Visibility.Collapsed;
-        HeroTitle.FontSize=low?18:narrow?20:23;
-        HeroTitle.Margin=new Thickness(0,low?1:4,0,0);
-        HeroAlbum.Margin=new Thickness(0,low?1:4,0,0);
-        HeroArtist.FontSize=narrow?13:14;
-        HeroPlay.Padding=new Thickness(narrow?12:18,0,narrow?12:18,0);
-        if(!GameIntegrationEnabled)return;
-        bool compact=width<845;
-        if(_clearStyle==(compact,Loc.Code))return;
-        _clearStyle=(compact,Loc.Code);
-        HeroClearQueue.Width=compact?36:double.NaN;
-        HeroClearQueue.Padding=new Thickness(compact?0:12,0,compact?0:12,0);
-        HeroClearQueue.Content=compact?Icon("radio",16,"Text"):
-            H(Icon("radio",15,"Text").Spaced(0,0,7),Text(Loc.T("BackToMix"),12.5,"Text",600));
+        // Home never renders the duplicate Hero track strip; playback controls live in the bottom bar and right Now Playing pane.
+        Hero.Visibility=Visibility.Collapsed;
+        HeroBand.Height=new GridLength(0);
+        MixHeading.Height=new GridLength(40);
+        MixHeader.VerticalAlignment=VerticalAlignment.Top;
+        MixHeader.Margin=new Thickness(0,-4,0,0);
     }
     private string? _stationsRenderKey;
     private bool _lastRenderedCanFavorite;
@@ -208,7 +179,6 @@ public partial class MainWindow
             if(StationRows.Children.Count!=0)StationRows.Children.Clear();
             if(StationRows.RowDefinitions.Count!=0)StationRows.RowDefinitions.Clear();
             _stationsRenderKey=_stationKey=null;
-            _clearStyle=null;
             HeroClearQueue.Content=null;
             HeroClearQueue.ToolTip=null;
             return;

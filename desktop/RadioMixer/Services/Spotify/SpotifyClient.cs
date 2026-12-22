@@ -92,7 +92,45 @@ internal sealed class SpotifyClient
     /// Fetches all playlists in the user's Spotify rootlist.
     /// Uses inline contents.metaItems returned by SpClient (1 HTTP call for up to 120 playlists),
     /// falling back to GetPlaylistSummaryAsync only for entries missing inline metadata.
-    public async Task<List<SpotifyPlaylistInfo>> GetUserPlaylistsAsync(CancellationToken ct = default)
+    /// Snapshot of remote Spotify folders parsed during the most recent successful rootlist read.
+    /// Null when rootlist was unavailable (fallback profile read) so callers never wipe existing folders.
+    public IReadOnlyList<RemotePlaylistFolder>? LastUserFolders { get; private set; }
+
+    private static bool TryParseSpotifyFolderStart(string? uri, out string folderId, out string folderName)
+    {
+        folderId = "";
+        folderName = "";
+        if (string.IsNullOrEmpty(uri) || !uri.StartsWith("spotify:start-group:", StringComparison.Ordinal))
+            return false;
+        string rest = uri["spotify:start-group:".Length..];
+        int colon = rest.IndexOf(':');
+        if (colon <= 0 || colon >= rest.Length - 1) return false;
+        string id = rest[..colon].Trim();
+        if (id.Length == 0 || id.Length > 96 || id.Any(char.IsControl)) return false;
+        string rawName = rest[(colon + 1)..];
+        string decoded;
+        try { decoded = Uri.UnescapeDataString(rawName); }
+        catch (UriFormatException) { decoded = rawName; }
+        string clean = Format.SafeTitle(decoded, Services.PlaylistFolder.MaxNameLength);
+        if (clean.Length == 0) return false;
+        folderId = id;
+        folderName = clean;
+        return true;
+    }
+
+    private static bool TryParseSpotifyFolderEnd(string? uri, out string folderId)
+    {
+        folderId = "";
+        if (string.IsNullOrEmpty(uri) || !uri.StartsWith("spotify:end-group:", StringComparison.Ordinal))
+            return false;
+        folderId = uri["spotify:end-group:".Length..].Trim();
+        return folderId.Length > 0;
+    }
+
+    public async Task<List<SpotifyPlaylistInfo>> GetUserPlaylistsAsync(CancellationToken ct = default) =>
+        (await GetUserPlaylistsWithFoldersAsync(ct).ConfigureAwait(false)).Playlists;
+
+    public async Task<(List<SpotifyPlaylistInfo> Playlists, IReadOnlyList<RemotePlaylistFolder>? Folders)> GetUserPlaylistsWithFoldersAsync(CancellationToken ct = default)
     {
         var profile = await GetProfileAsync(ct).ConfigureAwait(false);
         string encodedUser = Uri.EscapeDataString(profile.Username);
@@ -101,6 +139,11 @@ internal sealed class SpotifyClient
         var seen = new HashSet<string>(StringComparer.Ordinal);
         var inlineSummaries = new Dictionary<string, SpotifyPlaylistInfo>(StringComparer.Ordinal);
         var deletedIds = new HashSet<string>(StringComparer.Ordinal);
+        var folderStack = new Stack<(string Id, string Name)>();
+        var folderOrder = new List<string>();
+        var folderMeta = new Dictionary<string, (string Name, List<string> Playlists)>(StringComparer.Ordinal);
+        bool rootlistComplete = false;
+        string initialRevision = "";
         int offset = 0;
         const int pageSize = 120;
 
@@ -115,19 +158,34 @@ internal sealed class SpotifyClient
             }
             catch (SpotifyTrackNotFoundException)
             {
+                rootlistComplete = false;
                 break;
             }
             catch (SpotifyAuthException ex) when (!ex.RequiresReauth)
             {
+                rootlistComplete = false;
                 break;
             }
 
             using var doc = JsonDocument.Parse(bytes, SpotifySession.SafeJsonOptions);
             var root = doc.RootElement;
+            string pageRev = root.Str("revision");
+            if (initialRevision.Length == 0 && pageRev.Length > 0)
+                initialRevision = pageRev;
+            else if (initialRevision.Length > 0 && pageRev.Length > 0 && !string.Equals(initialRevision, pageRev, StringComparison.Ordinal))
+            {
+                rootlistComplete = false;
+                break;
+            }
+
             int totalLength = root.Num("length", 0);
             var contents = root.Get("contents");
             var items = contents.Get("items").Items().ToList();
-            if (items.Count == 0) break;
+            if (items.Count == 0)
+            {
+                rootlistComplete = totalLength == 0 || offset >= totalLength;
+                break;
+            }
 
             var metaItems = contents.Get("metaItems").Or(contents.Get("meta_items")).Items().ToList();
             bool alignedMeta = metaItems.Count == items.Count;
@@ -146,10 +204,50 @@ internal sealed class SpotifyClient
 
             for (int j = 0; j < items.Count; j++)
             {
-                string id = Format.ParseSpotifyPlaylistId(items[j].Str("uri"));
+                string rawUri = items[j].Str("uri");
+                if (TryParseSpotifyFolderStart(rawUri, out string fId, out string fName))
+                {
+                    string displayName = folderStack.Count > 0
+                        ? Format.SafeTitle(folderStack.Peek().Name + " / " + fName, Services.PlaylistFolder.MaxNameLength)
+                        : fName;
+                    if (displayName.Length == 0) displayName = fName;
+                    folderStack.Push((fId, displayName));
+                    if (!folderMeta.ContainsKey(fId))
+                    {
+                        folderOrder.Add(fId);
+                        folderMeta[fId] = (displayName, new List<string>());
+                    }
+                    continue;
+                }
+                if (TryParseSpotifyFolderEnd(rawUri, out string endId))
+                {
+                    if (folderStack.Count > 0)
+                    {
+                        if (string.Equals(folderStack.Peek().Id, endId, StringComparison.Ordinal))
+                            folderStack.Pop();
+                        else
+                        {
+                            var temp = new Stack<(string Id, string Name)>();
+                            bool found = false;
+                            while (folderStack.Count > 0)
+                            {
+                                var top = folderStack.Pop();
+                                if (string.Equals(top.Id, endId, StringComparison.Ordinal)) { found = true; break; }
+                                temp.Push(top);
+                            }
+                            if (!found)
+                                while (temp.Count > 0) folderStack.Push(temp.Pop());
+                        }
+                    }
+                    continue;
+                }
+
+                string id = Format.ParseSpotifyPlaylistId(rawUri);
                 if (id.Length != 22 || !seen.Add(id)) continue;
 
                 orderedIds.Add(id);
+                if (folderStack.Count > 0 && folderMeta.TryGetValue(folderStack.Peek().Id, out var activeFolder))
+                    activeFolder.Playlists.Add(id);
 
                 JsonElement metaEl = default;
                 if (alignedMeta)
@@ -188,22 +286,52 @@ internal sealed class SpotifyClient
             bool hasPos = contents.Get("pos").ValueKind is JsonValueKind.Number or JsonValueKind.String;
             int pos = hasPos ? contents.Num("pos", offset) : offset;
             if (hasPos && pos < offset && pos + items.Count <= offset)
+            {
+                rootlistComplete = false;
                 break;
+            }
 
             int nextOffset = Math.Max(offset + items.Count, pos + items.Count);
             if (nextOffset <= offset)
+            {
+                rootlistComplete = false;
                 break;
+            }
             offset = nextOffset;
 
             bool truncated = contents.Yes("truncated");
             if (totalLength > 0 ? offset >= totalLength : !truncated)
+            {
+                rootlistComplete = true;
                 break;
+            }
+        }
+
+        IReadOnlyList<RemotePlaylistFolder>? BuildFolders(ISet<string>? excludeDeleted)
+        {
+            if (!rootlistComplete) return null;
+            var synced = new List<RemotePlaylistFolder>(folderOrder.Count);
+            foreach (string fid in folderOrder)
+            {
+                var (name, rawPlIds) = folderMeta[fid];
+                var liveIds = rawPlIds
+                    .Where(pid => excludeDeleted == null || !excludeDeleted.Contains(pid))
+                    .Distinct(StringComparer.Ordinal)
+                    .ToArray();
+                synced.Add(new RemotePlaylistFolder(fid, name, liveIds));
+            }
+            return synced;
         }
 
         if (orderedIds.Count == 0)
             await TryCollectProfilePlaylistsAsync(encodedUser, orderedIds, seen, ct).ConfigureAwait(false);
 
-        if (orderedIds.Count == 0) return [];
+        if (orderedIds.Count == 0)
+        {
+            var emptyFolders = BuildFolders(deletedIds);
+            if (emptyFolders != null) LastUserFolders = emptyFolders;
+            return ([], emptyFolders);
+        }
 
         var results = new SpotifyPlaylistInfo?[orderedIds.Count];
         var missingIndices = new List<int>();
@@ -217,12 +345,14 @@ internal sealed class SpotifyClient
                 missingIndices.Add(i);
         }
 
+        var permanentlyUnavailableIds = new HashSet<string>(deletedIds, StringComparer.Ordinal);
         if (missingIndices.Count > 0)
         {
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             CancellationToken workCt = linkedCts.Token;
             SpotifyAuthException? fatalAuth = null;
             using var gate = new SemaphoreSlim(4, 4);
+            var permanentBag = new System.Collections.Concurrent.ConcurrentBag<string>();
             var tasks = missingIndices.Select(async idx =>
             {
                 string id = orderedIds[idx];
@@ -231,7 +361,10 @@ internal sealed class SpotifyClient
                 {
                     await gate.WaitAsync(workCt).ConfigureAwait(false);
                     entered = true;
-                    results[idx] = await GetPlaylistSummaryAsync(id, workCt).ConfigureAwait(false);
+                    var summary = await GetPlaylistSummaryAsync(id, workCt).ConfigureAwait(false);
+                    results[idx] = summary;
+                    if (summary == null || !summary.CanView)
+                        permanentBag.Add(id);
                 }
                 catch (SpotifyAuthException ex) when (ex.RequiresReauth)
                 {
@@ -243,11 +376,19 @@ internal sealed class SpotifyClient
                 {
                     // Sibling hit fatal auth error; abort remaining fetches promptly.
                 }
+                catch (SpotifyTrackNotFoundException)
+                {
+                    permanentBag.Add(id);
+                }
+                catch (HttpRequestException ex) when (ex.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Forbidden)
+                {
+                    permanentBag.Add(id);
+                }
                 catch (Exception ex) when (!workCt.IsCancellationRequested &&
-                    (ex is HttpRequestException or SpotifyTrackNotFoundException or SpotifyWriteException or JsonException or InvalidDataException or IOException ||
+                    (ex is HttpRequestException or SpotifyWriteException or JsonException or InvalidDataException or IOException ||
                      ex is SpotifyAuthException { RequiresReauth: false }))
                 {
-                    // Skip inaccessible (403), deleted (404), or malformed playlist entries without failing the whole library.
+                    // Skip transiently unreachable playlist summaries without stripping them from folder memberships.
                 }
                 finally
                 {
@@ -266,6 +407,7 @@ internal sealed class SpotifyClient
                 throw;
             }
             if (fatalAuth != null) throw fatalAuth;
+            foreach (string pid in permanentBag) permanentlyUnavailableIds.Add(pid);
         }
 
         var finalList = new List<SpotifyPlaylistInfo>(orderedIds.Count);
@@ -274,7 +416,9 @@ internal sealed class SpotifyClient
             if (info != null && info.CanView)
                 finalList.Add(info);
         }
-        return finalList;
+        var syncedFolders = BuildFolders(permanentlyUnavailableIds);
+        if (syncedFolders != null) LastUserFolders = syncedFolders;
+        return (finalList, syncedFolders);
     }
 
     /// Secondary SpClient fallback when rootlist is empty or unavailable (404/403):
@@ -395,7 +539,7 @@ internal sealed class SpotifyClient
 
                 var attrs = item.Get("attributes");
                 DateTimeOffset? addedAt = ParseTimestampMs(attrs.Get("timestamp"));
-                string? itemId = attrs.Str("itemId") is { Length: > 0 } iid ? iid : null;
+                string? itemId = attrs.Str("itemId", attrs.Str("item_id")) is { Length: > 0 } iid ? iid : null;
                 rawEntries.Add(("spotify:track:" + trackId, addedAt, itemId));
             }
 
@@ -407,6 +551,79 @@ internal sealed class SpotifyClient
             {
                 reachedEnd = true;
                 break;
+            }
+
+            // Fast parallel fetch for remaining pages of large playlists (>200 tracks) once totalLength is known.
+            int effectiveTotal = Math.Min(lastTotalLength, 20000);
+            if (offset == items.Count && items.Count == pageSize && effectiveTotal > offset)
+            {
+                var remainingOffsets = new List<int>();
+                for (int nextOff = offset; nextOff < effectiveTotal; nextOff += pageSize)
+                    remainingOffsets.Add(nextOff);
+
+                if (remainingOffsets.Count > 1)
+                {
+                    var pageBuckets = new List<(string Uri, DateTimeOffset? AddedAt, string? ItemId)>[remainingOffsets.Count];
+                    bool revisionMismatch = false;
+                    using var pageCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    CancellationToken pCt = pageCts.Token;
+                    using var pageGate = new SemaphoreSlim(4, 4);
+                    var pageTasks = remainingOffsets.Select(async (pageOff, bucketIdx) =>
+                    {
+                        bool entered = false;
+                        try
+                        {
+                            await pageGate.WaitAsync(pCt).ConfigureAwait(false);
+                            entered = true;
+                            string pPath = $"/playlist/v2/playlist/{id}?decorate=revision,attributes,length,owner,capabilities&from={pageOff}&length={pageSize}";
+                            byte[] pBytes = await SendSpClientAsync(HttpMethod.Get, pPath, null, null, "application/json", isMutation: false, pCt).ConfigureAwait(false);
+                            using var pDoc = JsonDocument.Parse(pBytes, SpotifySession.SafeJsonOptions);
+                            var pRoot = pDoc.RootElement;
+                            string pRev = Format.SafeTitle(pRoot.Str("revision"), 120);
+                            if (initialRevision.Length > 0 && pRev.Length > 0 && !string.Equals(initialRevision, pRev, StringComparison.Ordinal))
+                            {
+                                Volatile.Write(ref revisionMismatch, true);
+                                try { pageCts.Cancel(); } catch (ObjectDisposedException) { }
+                                return;
+                            }
+                            var bucket = new List<(string Uri, DateTimeOffset? AddedAt, string? ItemId)>(pageSize);
+                            foreach (var pItem in pRoot.Get("contents").Get("items").Items())
+                            {
+                                string pUri = pItem.Str("uri");
+                                string pTid = Format.ParseSpotifyTrackId(pUri);
+                                if (pTid.Length != 22) continue;
+                                var pAttrs = pItem.Get("attributes");
+                                DateTimeOffset? pAdded = ParseTimestampMs(pAttrs.Get("timestamp"));
+                                string? pItemId = pAttrs.Str("itemId", pAttrs.Str("item_id")) is { Length: > 0 } piid ? piid : null;
+                                bucket.Add(("spotify:track:" + pTid, pAdded, pItemId));
+                            }
+                            pageBuckets[bucketIdx] = bucket;
+                        }
+                        finally
+                        {
+                            if (entered) pageGate.Release();
+                        }
+                    }).ToList();
+
+                    try
+                    {
+                        await Task.WhenAll(pageTasks).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (Volatile.Read(ref revisionMismatch) && !ct.IsCancellationRequested)
+                    {
+                        throw new HumanError(Loc.T("PlaylistCheckIncompleteTryAgain"));
+                    }
+                    if (Volatile.Read(ref revisionMismatch))
+                        throw new HumanError(Loc.T("PlaylistCheckIncompleteTryAgain"));
+
+                    foreach (var bucket in pageBuckets)
+                    {
+                        if (bucket != null) rawEntries.AddRange(bucket);
+                    }
+                    onProgress?.Invoke(rawEntries.Count, Math.Max(effectiveTotal, rawEntries.Count));
+                    reachedEnd = true;
+                    break;
+                }
             }
         }
 
@@ -1316,6 +1533,415 @@ internal sealed class SpotifyClient
             Description: safeDesc);
     }
 
+    private readonly record struct RootlistItem(string Uri, string? ItemId);
+
+    private static object MakeRootlistItemObject(RootlistItem item, bool includeItemId = true) =>
+        includeItemId && !string.IsNullOrWhiteSpace(item.ItemId)
+            ? new { uri = item.Uri, attributes = new { itemId = item.ItemId!.Trim() } }
+            : new { uri = item.Uri };
+
+    private async Task<(string EncodedUser, string Revision, List<RootlistItem> Items)> ReadRawRootlistItemsAsync(CancellationToken ct)
+    {
+        var profile = await GetProfileAsync(ct).ConfigureAwait(false);
+        string encodedUser = Uri.EscapeDataString(profile.Username);
+        var entries = new List<RootlistItem>();
+        string initialRevision = "";
+        bool reachedEnd = false;
+        int offset = 0;
+        const int pageSize = 200;
+        while (offset < 5000)
+        {
+            ct.ThrowIfCancellationRequested();
+            string path = $"/playlist/v2/user/{encodedUser}/rootlist?decorate=revision,attributes,length&from={offset}&length={pageSize}";
+            byte[] bytes = await SendSpClientAsync(HttpMethod.Get, path, null, null, "application/json", isMutation: false, ct).ConfigureAwait(false);
+            using var doc = JsonDocument.Parse(bytes, SpotifySession.SafeJsonOptions);
+            var root = doc.RootElement;
+            string pageRev = root.Str("revision");
+            if (initialRevision.Length == 0 && pageRev.Length > 0)
+                initialRevision = pageRev;
+            else if (initialRevision.Length > 0 && pageRev.Length > 0 && !string.Equals(initialRevision, pageRev, StringComparison.Ordinal))
+                throw new SpotifyWriteException("Spotify rootlist changed during read; retry.");
+
+            int totalLength = root.Num("length", 0);
+            var contents = root.Get("contents");
+            var items = contents.Get("items").Items().ToList();
+            if (items.Count == 0)
+            {
+                reachedEnd = totalLength == 0 || offset >= totalLength;
+                break;
+            }
+            foreach (var item in items)
+            {
+                var attrs = item.Get("attributes");
+                string? itemId = attrs.Str("itemId", attrs.Str("item_id")) is { Length: > 0 } iid ? iid : null;
+                entries.Add(new RootlistItem(item.Str("uri"), itemId));
+            }
+
+            bool hasPos = contents.Get("pos").ValueKind is JsonValueKind.Number or JsonValueKind.String;
+            int pos = hasPos ? contents.Num("pos", offset) : offset;
+            if (hasPos && pos < offset && pos + items.Count <= offset)
+                break;
+            int nextOffset = Math.Max(offset + items.Count, pos + items.Count);
+            if (nextOffset <= offset)
+                break;
+            offset = nextOffset;
+
+            bool truncated = contents.Yes("truncated");
+            if (totalLength > 0 ? offset >= totalLength : !truncated)
+            {
+                reachedEnd = true;
+                break;
+            }
+        }
+        if (!reachedEnd)
+            throw new SpotifyWriteException("Incomplete Spotify rootlist read.");
+        return (encodedUser, initialRevision, entries);
+    }
+
+    private async Task PostRootlistOpsAsync(string encodedUser, object[] ops, CancellationToken ct, string? baseRevision = null)
+    {
+        if (ops.Length == 0) return;
+        object delta = new { ops, info = new { source = new { client = "CLIENT" } } };
+        object payload = string.IsNullOrEmpty(baseRevision)
+            ? new { deltas = new[] { delta }, wantResultingRevisions = true }
+            : new { baseRevision, deltas = new[] { delta }, wantResultingRevisions = true };
+        byte[] body = JsonSerializer.SerializeToUtf8Bytes(payload);
+        await SendSpClientAsync(
+            HttpMethod.Post,
+            $"/playlist/v2/user/{encodedUser}/rootlist/changes",
+            body,
+            "application/json",
+            "application/json",
+            isMutation: true,
+            ct).ConfigureAwait(false);
+    }
+
+    private static string? EnclosingFolderIdAt(IReadOnlyList<string> uris, int index)
+    {
+        var stack = new Stack<string>();
+        for (int i = 0; i < index && i < uris.Count; i++)
+        {
+            string u = uris[i];
+            if (TryParseSpotifyFolderStart(u, out string fId, out _))
+                stack.Push(fId);
+            else if (TryParseSpotifyFolderEnd(u, out string endId) && stack.Count > 0)
+            {
+                if (string.Equals(stack.Peek(), endId, StringComparison.Ordinal))
+                    stack.Pop();
+                else
+                {
+                    var temp = new Stack<string>();
+                    bool found = false;
+                    while (stack.Count > 0)
+                    {
+                        string top = stack.Pop();
+                        if (string.Equals(top, endId, StringComparison.Ordinal)) { found = true; break; }
+                        temp.Push(top);
+                    }
+                    if (!found)
+                        while (temp.Count > 0) stack.Push(temp.Pop());
+                }
+            }
+        }
+        return stack.Count > 0 ? stack.Peek() : null;
+    }
+
+    private static string ParentFolderDisplayPrefixAt(IReadOnlyList<string> uris, int index)
+    {
+        var stack = new Stack<(string Id, string Name)>();
+        for (int i = 0; i < index && i < uris.Count; i++)
+        {
+            string u = uris[i];
+            if (TryParseSpotifyFolderStart(u, out string fId, out string fName))
+            {
+                string display = stack.Count > 0
+                    ? Format.SafeTitle(stack.Peek().Name + " / " + fName, Services.PlaylistFolder.MaxNameLength)
+                    : fName;
+                stack.Push((fId, display.Length > 0 ? display : fName));
+            }
+            else if (TryParseSpotifyFolderEnd(u, out string endId) && stack.Count > 0)
+            {
+                if (string.Equals(stack.Peek().Id, endId, StringComparison.Ordinal))
+                    stack.Pop();
+                else
+                {
+                    var temp = new Stack<(string Id, string Name)>();
+                    bool found = false;
+                    while (stack.Count > 0)
+                    {
+                        var top = stack.Pop();
+                        if (string.Equals(top.Id, endId, StringComparison.Ordinal)) { found = true; break; }
+                        temp.Push(top);
+                    }
+                    if (!found)
+                        while (temp.Count > 0) stack.Push(temp.Pop());
+                }
+            }
+        }
+        return stack.Count > 0 ? stack.Peek().Name + " / " : "";
+    }
+
+    public async Task<string> CreateFolderAsync(string name, CancellationToken ct = default)
+    {
+        string safeName = Format.SafeTitle(name ?? "", Services.PlaylistFolder.MaxNameLength);
+        if (safeName.Length == 0)
+            throw new SpotifyWriteException("Invalid Spotify folder name.");
+        var profile = await GetProfileAsync(ct).ConfigureAwait(false);
+        string encodedUser = Uri.EscapeDataString(profile.Username);
+        string folderId = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(8)).ToLowerInvariant();
+        string encodedName = Uri.EscapeDataString(safeName);
+        string nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture);
+        await PostRootlistOpsAsync(encodedUser,
+        [
+            new
+            {
+                kind = "ADD",
+                add = new
+                {
+                    items = new object[]
+                    {
+                        new { uri = $"spotify:start-group:{folderId}:{encodedName}", attributes = new { timestamp = nowMs } },
+                        new { uri = $"spotify:end-group:{folderId}", attributes = new { timestamp = nowMs } }
+                    },
+                    addFirst = true
+                }
+            }
+        ], ct).ConfigureAwait(false);
+        return folderId;
+    }
+
+    public async Task RenameFolderAsync(string folderId, string newName, CancellationToken ct = default)
+    {
+        string safeName = Format.SafeTitle(newName ?? "", Services.PlaylistFolder.MaxNameLength);
+        if (string.IsNullOrWhiteSpace(folderId) || safeName.Length == 0) return;
+        var (encodedUser, rev, items) = await ReadRawRootlistItemsAsync(ct).ConfigureAwait(false);
+        var uris = items.Select(x => x.Uri).ToList();
+        string prefix = $"spotify:start-group:{folderId}:";
+        int startIdx = items.FindIndex(x => x.Uri.StartsWith(prefix, StringComparison.Ordinal));
+        if (startIdx < 0) return;
+        string parentPrefix = ParentFolderDisplayPrefixAt(uris, startIdx);
+        if (parentPrefix.Length > 0 && safeName.StartsWith(parentPrefix, StringComparison.OrdinalIgnoreCase) &&
+            safeName.Length > parentPrefix.Length)
+            safeName = Format.SafeTitle(safeName[parentPrefix.Length..], Services.PlaylistFolder.MaxNameLength);
+        if (safeName.Length == 0) return;
+        var oldItem = items[startIdx];
+        string encodedName = Uri.EscapeDataString(safeName);
+        string newStartUri = $"spotify:start-group:{folderId}:{encodedName}";
+        if (string.Equals(oldItem.Uri, newStartUri, StringComparison.Ordinal)) return;
+
+        // Primary: atomic in-place UPDATE_ITEM_URIS (playlist4_external.proto Op.Kind.UPDATE_ITEM_URIS = 7).
+        try
+        {
+            await PostRootlistOpsAsync(encodedUser,
+            [
+                new
+                {
+                    kind = "UPDATE_ITEM_URIS",
+                    updateItemUris = new
+                    {
+                        uriReplacements = new[]
+                        {
+                            new
+                            {
+                                item = MakeRootlistItemObject(oldItem, includeItemId: true),
+                                newUri = newStartUri
+                            }
+                        }
+                    }
+                }
+            ], ct).ConfigureAwait(false);
+            return;
+        }
+        catch (SpotifyWriteException ex) when (ex.StatusCode == 400) { }
+
+        string nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture);
+        var newStartEntry = new[] { new { uri = newStartUri, attributes = new { timestamp = nowMs } } };
+
+        // Fallback 1: Keyed REM + item-anchored ADD (no fragile index or baseVersion required).
+        try
+        {
+            object anchoredAdd = startIdx == 0
+                ? new { addFirst = true, items = newStartEntry }
+                : startIdx + 1 < items.Count
+                    ? new { addBeforeItem = MakeRootlistItemObject(items[startIdx + 1], includeItemId: true), items = newStartEntry }
+                    : new { addLast = true, items = newStartEntry };
+            await PostRootlistOpsAsync(encodedUser,
+            [
+                new { kind = "REM", rem = new { items = new[] { MakeRootlistItemObject(oldItem, includeItemId: true) }, itemsAsKey = true } },
+                new { kind = "ADD", add = anchoredAdd }
+            ], ct).ConfigureAwait(false);
+            return;
+        }
+        catch (SpotifyWriteException ex) when (ex.StatusCode == 400) { }
+
+        // Fallback 2: Keyed REM + index ADD with top-level ListChanges.baseRevision.
+        object indexAdd = startIdx == 0
+            ? new { addFirst = true, items = newStartEntry }
+            : new { fromIndex = startIdx, items = newStartEntry };
+        await PostRootlistOpsAsync(encodedUser,
+        [
+            new { kind = "REM", rem = new { items = new[] { MakeRootlistItemObject(oldItem, includeItemId: false) }, itemsAsKey = true } },
+            new { kind = "ADD", add = indexAdd }
+        ], ct, string.IsNullOrEmpty(rev) ? null : rev).ConfigureAwait(false);
+    }
+
+    public async Task DeleteFolderAsync(string folderId, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(folderId)) return;
+        var (encodedUser, _, items) = await ReadRawRootlistItemsAsync(ct).ConfigureAwait(false);
+        string startPrefix = $"spotify:start-group:{folderId}:";
+        string endUri = $"spotify:end-group:{folderId}";
+        int startIdx = items.FindIndex(x => x.Uri.StartsWith(startPrefix, StringComparison.Ordinal));
+        int endIdx = items.FindIndex(x => string.Equals(x.Uri, endUri, StringComparison.Ordinal));
+        if (startIdx < 0 && endIdx < 0) return;
+        // Keyed REM by exact unique folder marker URI: impossible to accidentally remove any user playlist even on concurrent edits.
+        object[] BuildRemItems(bool includeItemId)
+        {
+            var list = new List<object>(2);
+            if (endIdx >= 0) list.Add(MakeRootlistItemObject(items[endIdx], includeItemId));
+            if (startIdx >= 0) list.Add(MakeRootlistItemObject(items[startIdx], includeItemId));
+            return list.ToArray();
+        }
+        bool hasAnyItemId = (startIdx >= 0 && !string.IsNullOrWhiteSpace(items[startIdx].ItemId)) ||
+                            (endIdx >= 0 && !string.IsNullOrWhiteSpace(items[endIdx].ItemId));
+        try
+        {
+            await PostRootlistOpsAsync(encodedUser,
+            [
+                new { kind = "REM", rem = new { items = BuildRemItems(includeItemId: hasAnyItemId), itemsAsKey = true } }
+            ], ct).ConfigureAwait(false);
+        }
+        catch (SpotifyWriteException ex) when (ex.StatusCode == 400 && hasAnyItemId)
+        {
+            await PostRootlistOpsAsync(encodedUser,
+            [
+                new { kind = "REM", rem = new { items = BuildRemItems(includeItemId: false), itemsAsKey = true } }
+            ], ct).ConfigureAwait(false);
+        }
+    }
+
+    public async Task MovePlaylistsToFolderAsync(IReadOnlyList<string> playlistIds, string? targetFolderId, CancellationToken ct = default)
+    {
+        if (playlistIds.Count == 0) return;
+        var (encodedUser, rev, items) = await ReadRawRootlistItemsAsync(ct).ConfigureAwait(false);
+        if (items.Count == 0) return;
+
+        var uris = items.Select(x => x.Uri).ToList();
+        string? startPrefix = string.IsNullOrWhiteSpace(targetFolderId) ? null : $"spotify:start-group:{targetFolderId}:";
+        int initialStartIdx = startPrefix == null
+            ? -1
+            : items.FindIndex(x => x.Uri.StartsWith(startPrefix, StringComparison.Ordinal));
+        if (startPrefix != null && initialStartIdx < 0)
+            return;
+
+        // Collect unique exact rootlist entries that genuinely need moving.
+        var toMoveItems = new List<RootlistItem>();
+        var seenPids = new HashSet<string>(StringComparer.Ordinal);
+        foreach (string rawId in playlistIds)
+        {
+            string pid = ResolvePlaylistId(rawId);
+            if (pid.Length != 22 || !seenPids.Add(pid)) continue;
+            int idx = items.FindIndex(x => string.Equals(Format.ParseSpotifyPlaylistId(x.Uri), pid, StringComparison.Ordinal));
+            if (idx < 0) continue;
+            string? enclosing = EnclosingFolderIdAt(uris, idx);
+            if (startPrefix != null)
+            {
+                if (string.Equals(enclosing, targetFolderId, StringComparison.Ordinal)) continue;
+            }
+            else
+            {
+                if (enclosing == null) continue;
+            }
+            toMoveItems.Add(items[idx]);
+        }
+        if (toMoveItems.Count == 0) return;
+
+        RootlistItem? targetStartItem = initialStartIdx >= 0 ? items[initialStartIdx] : null;
+        bool hasAnyItemId = toMoveItems.Any(x => !string.IsNullOrWhiteSpace(x.ItemId)) ||
+                            (targetStartItem.HasValue && !string.IsNullOrWhiteSpace(targetStartItem.Value.ItemId));
+
+        object[] BuildKeyedMoveOps(bool includeItemId)
+        {
+            var movedObjs = toMoveItems.Select(x => MakeRootlistItemObject(x, includeItemId)).ToArray();
+            object movPayload = targetStartItem.HasValue
+                ? new { items = movedObjs, addAfterItem = MakeRootlistItemObject(targetStartItem.Value, includeItemId) }
+                : new { items = movedObjs, addFirst = true };
+            return [new { kind = "MOV", mov = movPayload }];
+        }
+
+        // Primary: Spotify 1.2.52 item-keyed MOV (playlist4_external.proto Mov.items + add_after_item / add_first).
+        // Atomic, immune to concurrent index drift, and requires no baseVersion inside Delta.
+        try
+        {
+            await PostRootlistOpsAsync(encodedUser, BuildKeyedMoveOps(includeItemId: hasAnyItemId), ct).ConfigureAwait(false);
+            return;
+        }
+        catch (SpotifyWriteException ex) when (ex.StatusCode == 400) { }
+
+        if (hasAnyItemId)
+        {
+            try
+            {
+                await PostRootlistOpsAsync(encodedUser, BuildKeyedMoveOps(includeItemId: false), ct).ConfigureAwait(false);
+                return;
+            }
+            catch (SpotifyWriteException ex) when (ex.StatusCode == 400) { }
+        }
+
+        if (!string.IsNullOrEmpty(rev))
+        {
+            try
+            {
+                await PostRootlistOpsAsync(encodedUser, BuildKeyedMoveOps(includeItemId: hasAnyItemId), ct, rev).ConfigureAwait(false);
+                return;
+            }
+            catch (SpotifyWriteException ex) when (ex.StatusCode == 400) { }
+        }
+
+        // Index-based MOV fallback (with top-level ListChanges.baseRevision, then revisionless).
+        var simUris = new List<string>(uris);
+        var indexOps = new List<object>();
+        foreach (var moving in toMoveItems)
+        {
+            string pid = Format.ParseSpotifyPlaylistId(moving.Uri);
+            int fromIdx = simUris.FindIndex(u => string.Equals(Format.ParseSpotifyPlaylistId(u), pid, StringComparison.Ordinal));
+            if (fromIdx < 0) continue;
+            string? enclosing = EnclosingFolderIdAt(simUris, fromIdx);
+            int toIdx;
+            if (startPrefix != null)
+            {
+                if (string.Equals(enclosing, targetFolderId, StringComparison.Ordinal)) continue;
+                int startIdx = simUris.FindIndex(u => u.StartsWith(startPrefix, StringComparison.Ordinal));
+                if (startIdx < 0) continue;
+                toIdx = startIdx + 1;
+            }
+            else
+            {
+                if (enclosing == null) continue;
+                toIdx = 0;
+            }
+            if (fromIdx == toIdx || fromIdx + 1 == toIdx) continue;
+            indexOps.Add(new { kind = "MOV", mov = new { fromIndex = fromIdx, length = 1, toIndex = toIdx } });
+            string movedUri = simUris[fromIdx];
+            simUris.RemoveAt(fromIdx);
+            int insertAt = fromIdx < toIdx ? toIdx - 1 : toIdx;
+            simUris.Insert(Math.Clamp(insertAt, 0, simUris.Count), movedUri);
+        }
+        if (indexOps.Count == 0) return;
+
+        if (!string.IsNullOrEmpty(rev))
+        {
+            try
+            {
+                await PostRootlistOpsAsync(encodedUser, indexOps.ToArray(), ct, rev).ConfigureAwait(false);
+                return;
+            }
+            catch (SpotifyWriteException ex) when (ex.StatusCode == 400) { }
+        }
+
+        await PostRootlistOpsAsync(encodedUser, indexOps.ToArray(), ct).ConfigureAwait(false);
+    }
+
     private async Task<JsonDocument> QueryPathfinderAsync(
         string operationName,
         string sha256Hash,
@@ -1499,7 +2125,16 @@ internal sealed class SpotifyClient
                 if (!res.IsSuccessStatusCode)
                 {
                     if (isMutation)
+                    {
+                        if (raw.Length > 0)
+                        {
+                            string snippet = Encoding.UTF8.GetString(raw, 0, Math.Min(raw.Length, 180));
+                            snippet = new string(snippet.Where(c => !char.IsControl(c) || c == ' ').ToArray()).Trim();
+                            if (snippet.Length > 0)
+                                System.Diagnostics.Debug.WriteLine($"ONDA Spotify mutation HTTP {statusCode}: {snippet}");
+                        }
                         throw new SpotifyWriteException($"Modifica Spotify non riuscita (HTTP {statusCode}).", statusCode);
+                    }
                     if (res.StatusCode == HttpStatusCode.NotFound)
                         throw new SpotifyTrackNotFoundException("Contenuto Spotify non trovato.");
                     if (res.StatusCode == HttpStatusCode.Forbidden)

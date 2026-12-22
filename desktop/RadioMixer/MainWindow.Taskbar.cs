@@ -56,7 +56,7 @@ public partial class MainWindow
         bool active=_ready && !_choosingUsageMode && _awaitingGame==null && CanUseMediaKeys &&
             (live==null?_current!=null:live is {Tuned:true,Id:>0});
         bool previous=active && (live!=null || _queue.Count>0);
-        bool next=active && (live!=null || _queueIndex+1<_queue.Count);
+        bool next=active && (live!=null || _queueIndex+1<_queue.Count || (DesktopShuffle && _queue.Count>1));
         // The main player's centre button means Cancel during a desktop load.
         // A thumbnail Play click must never cancel an incoming track.
         bool toggle=active && _loadingAudio==null && _resolvingSpotifyAudio==null;

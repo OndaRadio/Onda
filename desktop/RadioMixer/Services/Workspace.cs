@@ -14,7 +14,77 @@ internal sealed record StationSource(string PlaylistId,string Profile,string Tid
     public bool CheckPlaybackCatalog {get;init;}
 }
 internal sealed record SpotifyStationSource(string PlaylistId,string Profile,string SpotifyProfile,bool IsPublic,bool CustomTitle=false);
+internal sealed record AppleMusicStationSource(string Storefront,string PlaylistId,string Url,string Profile,bool CustomTitle=false,string LastModified="",string LastSourceHash="");
+internal sealed record AppleMusicAccountLink(string Storefront,string PlaylistId,string Url,string Profile,string TargetProvider,string TargetPlaylistId,string TargetAccountKey,string LastModified="",string LastSourceHash="");
 internal sealed record DetectedPortal(string Name,string ExePath,string Folder,string ModsDir,bool LoaderInstalled,bool IsRunning);
+
+// A sidebar playlist group (local or synced from Spotify/TIDAL). Keys use the same provider/account identity as pins.
+// Never remove a member just because a provider is offline or still loading.
+internal sealed record PlaylistFolder(string Id,string Owner,string Name,bool Collapsed,string[] Keys,string? Source=null)
+{
+    internal const int MaxNameLength=64;
+    internal const int MaxFolders=512;
+
+    internal static string? SanitizeSource(string? raw)
+    {
+        if(string.IsNullOrWhiteSpace(raw))return null;
+        string trimmed=raw.Trim();
+        if(trimmed.Length>128 || trimmed.Any(char.IsControl))return null;
+        if(trimmed.StartsWith("tidal:",StringComparison.Ordinal))
+        {
+            string id=trimmed[6..].Trim();
+            return id.Length>0 ? "tidal:"+id.ToLowerInvariant() : null;
+        }
+        if(trimmed.StartsWith("spotify:",StringComparison.Ordinal))
+        {
+            string id=trimmed[8..].Trim();
+            return id.Length>0 ? "spotify:"+id : null;
+        }
+        return null;
+    }
+
+    internal static List<PlaylistFolder> Sanitize(List<PlaylistFolder>? raw)
+    {
+        if(raw is not {Count:>0})return [];
+        var result=new List<PlaylistFolder>();
+        var ids=new HashSet<string>(StringComparer.Ordinal);
+        var sources=new HashSet<(string Owner,string Source)>();
+        var members=new HashSet<(string Owner,string Key)>();
+        foreach(var folder in raw)
+        {
+            if(result.Count>=MaxFolders)break;
+            string trimmedName=folder?.Name?.Trim()??"";
+            if(folder==null || !Guid.TryParseExact(folder.Id,"N",out _) ||
+               !Workspace.IsValidPlaylistOrderKey(folder.Owner) || trimmedName.Length==0 ||
+               trimmedName.Length>MaxNameLength || trimmedName.Any(char.IsControl) || !ids.Add(folder.Id))continue;
+            string? source=SanitizeSource(folder.Source);
+            if(source!=null && !sources.Add((folder.Owner,source)))continue;
+            var keys=new List<string>();
+            foreach(var key in folder.Keys??[])
+            {
+                if(members.Count>=Workspace.MaxPlaylistOrderEntries)break;
+                if(Workspace.IsValidPlaylistOrderKey(key) && members.Add((folder.Owner,key)))keys.Add(key);
+            }
+            result.Add(folder with {Name=trimmedName,Keys=keys.ToArray(),Source=source});
+        }
+        return result;
+    }
+
+    // Replace only the explicitly selected memberships. Other accounts, pins
+    // and playlists absent from the current library keep their original slots.
+    internal static List<PlaylistFolder> Move(List<PlaylistFolder> folders,string owner,
+        IReadOnlySet<string> keys,string? destination)
+    {
+        if(destination!=null && !folders.Any(f=>f.Owner==owner && f.Id==destination))return folders;
+        return folders.Select(folder=>
+        {
+            if(folder.Owner!=owner)return folder;
+            if(folder.Id==destination)return folder with {Keys=folder.Keys.Union(keys,StringComparer.Ordinal).ToArray()};
+            if(!folder.Keys.Any(keys.Contains))return folder;
+            return folder with {Keys=folder.Keys.Where(key=>!keys.Contains(key)).ToArray()};
+        }).ToList();
+    }
+}
 
 internal sealed class Preferences
 {
@@ -30,6 +100,10 @@ internal sealed class Preferences
     public string AudioOutputId {get;set;} = "";
     public Dictionary<string,int> PlaylistPins {get;set;} = [];
     public Dictionary<string,int> SidebarPlaylistOrder {get;set;} = [];
+    public List<PlaylistFolder> PlaylistFolders {get;set;} = [];
+    public HashSet<string> RemoteFolderPinMigratedOwners {get;set;} = [];
+    [System.Text.Json.Serialization.JsonExtensionData]
+    public Dictionary<string,JsonElement>? ExtensionData {get;set;}
     public string GamePath {get;set;} = "";
     public string VodkaModsPath {get;set;} = "";
     public string PrimaryStation {get;set;} = "";
@@ -56,6 +130,8 @@ internal sealed class Preferences
     public Dictionary<string,string> SpotifyMirrors {get;set;} = [];
     public Dictionary<string,StationSource> StationSources {get;set;} = [];
     public Dictionary<string,SpotifyStationSource> SpotifySources {get;set;} = [];
+    public Dictionary<string,AppleMusicStationSource> AppleMusicSources {get;set;} = [];
+    public Dictionary<string,AppleMusicAccountLink> AppleMusicAccountLinks {get;set;} = [];
     public Dictionary<long,string> TrackCovers {get;set;} = [];
     public string LastCleanupVersion {get;set;} = "";
 }
@@ -330,6 +406,7 @@ internal sealed class Workspace
         Prefs.Favorites ??= []; Prefs.Played ??= [];
         Prefs.PlaylistPins = SanitizePlaylistOrder(Prefs.PlaylistPins);
         Prefs.SidebarPlaylistOrder = SanitizePlaylistOrder(Prefs.SidebarPlaylistOrder);
+        Prefs.PlaylistFolders = PlaylistFolder.Sanitize(Prefs.PlaylistFolders);
         if(string.IsNullOrWhiteSpace(Prefs.AudioOutputId) || Prefs.AudioOutputId.Length>1024 ||
            Prefs.AudioOutputId.Any(char.IsControl))Prefs.AudioOutputId="";
         Prefs.CommunityStations ??= []; Prefs.PersonalStations ??= [];
@@ -338,6 +415,8 @@ internal sealed class Workspace
         Prefs.SpotifyMirrors ??= [];
         Prefs.StationSources ??= [];
         Prefs.SpotifySources ??= [];
+        Prefs.AppleMusicSources ??= [];
+        Prefs.AppleMusicAccountLinks ??= [];
         Prefs.TrackCovers ??= [];
         Prefs.LastCleanupVersion = SanitizeCleanupVersion(Prefs.LastCleanupVersion);
         Prefs.PreviewVolume = Math.Clamp(Prefs.PreviewVolume,0,1);
@@ -1133,17 +1212,52 @@ internal sealed class Workspace
         return trimmed;
     }
 
+    private readonly object _prefsWriteGate = new();
+    private long _prefsWriteGen;
+
     internal void SanitizePreferenceBounds()
     {
         Prefs.PlaylistPins = SanitizePlaylistOrder(Prefs.PlaylistPins);
         Prefs.SidebarPlaylistOrder = SanitizePlaylistOrder(Prefs.SidebarPlaylistOrder);
+        Prefs.PlaylistFolders = PlaylistFolder.Sanitize(Prefs.PlaylistFolders);
+        Prefs.RemoteFolderPinMigratedOwners ??= [];
         Prefs.LastCleanupVersion = SanitizeCleanupVersion(Prefs.LastCleanupVersion);
     }
 
     public void SavePreferences()
     {
-        SanitizePreferenceBounds();
-        AtomicWrite(PrefsFile, JsonSerializer.SerializeToUtf8Bytes(Prefs, Json));
+        lock(_prefsWriteGate)
+        {
+            SanitizePreferenceBounds();
+            _prefsWriteGen++;
+            AtomicWrite(PrefsFile, JsonSerializer.SerializeToUtf8Bytes(Prefs, Json));
+        }
+    }
+
+    internal void SavePreferencesAsync(Action<Exception>? onSerializeError = null)
+    {
+        byte[] bytes;
+        long gen;
+        lock(_prefsWriteGate)
+        {
+            try
+            {
+                SanitizePreferenceBounds();
+                bytes = JsonSerializer.SerializeToUtf8Bytes(Prefs, Json);
+                gen = ++_prefsWriteGen;
+            }
+            catch(Exception ex) { onSerializeError?.Invoke(ex); return; }
+        }
+        string target = PrefsFile;
+        _ = Task.Run(() =>
+        {
+            lock(_prefsWriteGate)
+            {
+                if(gen != _prefsWriteGen) return;
+                try { AtomicWrite(target, bytes); }
+                catch(Exception ex) when(ex is IOException or UnauthorizedAccessException) { }
+            }
+        });
     }
     public TidalLibraryCache? ReadTidalCache(string libraryKey)
     {

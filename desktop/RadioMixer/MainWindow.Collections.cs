@@ -246,6 +246,16 @@ public partial class MainWindow
     {
         if(Store.RequiresProfile && !_api.SignedIn){Account();return;}
         Prompt(Loc.T("OpenById"),Loc.T("StationIdHint"),"",Loc.T("Open"),id=>{
+            if(Format.IsAppleMusicPrivateLibraryUrl(id))
+            {
+                Notify(Loc.T("AppleMusicPrivatePlaylistHint"));
+                return;
+            }
+            if(Format.TryParseAppleMusicPlaylistUrl(id,out var amStorefront,out var amPlaylistId,out _))
+            {
+                OpenList(new Mix(AppleMusicListId(amStorefront,amPlaylistId),Loc.T("AppleMusicPlaylist"),"",0,[],ListKind.AppleMusicPlaylist));
+                return;
+            }
             if(Format.ParseSpotifyPlaylistId(id) is {Length:22} spPid)
             {
                 if(!SpotifyLinked){Notify(Loc.T("LinkSpotifyToImport"));return;}
@@ -336,9 +346,16 @@ public partial class MainWindow
                     TogglePlaylistPin(m);
             }));
         }
+        AddPlaylistFolderActions(items,m);
         if(m.Kind is ListKind.Personal or ListKind.Favorites)
         {
             if(_api.SignedIn)StationAction(items,m);
+            if(AppleMusicLinkOf(m) is {} amPersonalLink)
+            {
+                items.Add(("refresh-cw",Loc.T("SyncFromAppleMusic"),()=>SyncAppleMusicAccountLinkNow(m)));
+                items.Add(("external-link",Loc.T("OpenInAppleMusic"),()=>Safe(()=>OpenValidatedAppleMusicUrl(amPersonalLink.Url))));
+                items.Add(("unlink",Loc.T("UnlinkAppleMusicSync"),()=>UnbindAppleMusicAccountLink(m)));
+            }
             CloneAction(items,m);
             if(CanEditPersonal(m) && TidalWritable && _tidal is {} tidal)
             {
@@ -375,9 +392,37 @@ public partial class MainWindow
         if(m.Kind is ListKind.SpotifyFavorites or ListKind.SpotifyPlaylist)
         {
             if(GameIntegrationEnabled && _api.SignedIn)SpotifyStationAction(items,m);
+            if(AppleMusicLinkOf(m) is {} amSpotifyLink)
+            {
+                items.Add(("refresh-cw",Loc.T("SyncFromAppleMusic"),()=>SyncAppleMusicAccountLinkNow(m)));
+                items.Add(("external-link",Loc.T("OpenInAppleMusic"),()=>Safe(()=>OpenValidatedAppleMusicUrl(amSpotifyLink.Url))));
+                items.Add(("unlink",Loc.T("UnlinkAppleMusicSync"),()=>UnbindAppleMusicAccountLink(m)));
+            }
             CloneAction(items,m);
             if(m.Kind==ListKind.SpotifyPlaylist && IsValidSpotifyBase62Id(m.Id))
                 items.Add(("external-link",Loc.T("OpenInSpotify"),()=>Safe(()=>OpenValidatedSpotifyUrl($"https://open.spotify.com/playlist/{m.Id}"))));
+            Menu(anchor,items.ToArray());
+            return;
+        }
+        if(m.Kind==ListKind.AppleMusicPlaylist && TrySplitAppleMusicListId(m.Id,out var amSf,out var amPid))
+        {
+            string amUrl=$"https://music.apple.com/{amSf}/playlist/{amPid}";
+            if(GameIntegrationEnabled && _api.SignedIn)
+            {
+                if(FindMirroredAppleMusicMixerId(amSf,amPid) is {} amStation && OnWheel(amStation))
+                {
+                    items.Add(("radio",Loc.T("ManageRadio"),StationCommand(()=>Navigate(Page.Stations))));
+                    items.Add(("refresh-cw",Loc.T("SyncFromAppleMusic"),StationCommand(()=>MirrorAppleMusicToRadio(amSf,amPid,amUrl,forceResync:true))));
+                }
+                else items.Add(("radio",Loc.T("AddToRadio"),StationCommand(()=>MirrorAppleMusicToRadio(amSf,amPid,amUrl))));
+            }
+            if(TidalLinked && TidalWritable)
+                items.Add(("refresh-cw",Loc.F("AppleMusicSyncToProvider","TIDAL"),()=>SyncAppleMusicPlaylistToAccount(amSf,amPid,amUrl,m.Title,toTidal:true)));
+            if(SpotifyLinked)
+                items.Add(("refresh-cw",Loc.F("AppleMusicSyncToProvider","Spotify"),()=>SyncAppleMusicPlaylistToAccount(amSf,amPid,amUrl,m.Title,toTidal:false)));
+            if(_api.SignedIn && !Store.IsPersonal)
+                items.Add(("import",Loc.T("ImportToLibrary"),()=>ImportDialog(null,amUrl)));
+            items.Add(("external-link",Loc.T("OpenInAppleMusic"),()=>Safe(()=>OpenValidatedAppleMusicUrl(amUrl))));
             Menu(anchor,items.ToArray());
             return;
         }
@@ -389,7 +434,19 @@ public partial class MainWindow
             else items.Add(("radio",Loc.T("AddToRadio"),StationCommand(()=>AddStation(m))));
         }
         if(m.Kind==ListKind.Mixer)
+        {
+            if(AppleMusicSourceOf(m.Id) is {} amStationSrc)
+            {
+                items.Add(("refresh-cw",Loc.T("SyncFromAppleMusic"),()=>Run(()=>PollLinkedAppleMusicStationAsync(m.Id,amStationSrc,Life,force:true))));
+                if(TidalLinked && TidalWritable)
+                    items.Add(("copy",Loc.F("AppleMusicSyncToProvider","TIDAL"),()=>SyncAppleMusicPlaylistToAccount(amStationSrc.Storefront,amStationSrc.PlaylistId,amStationSrc.Url,m.Title,toTidal:true)));
+                if(SpotifyLinked)
+                    items.Add(("copy",Loc.F("AppleMusicSyncToProvider","Spotify"),()=>SyncAppleMusicPlaylistToAccount(amStationSrc.Storefront,amStationSrc.PlaylistId,amStationSrc.Url,m.Title,toTidal:false)));
+                items.Add(("external-link",Loc.T("OpenInAppleMusic"),()=>Safe(()=>OpenValidatedAppleMusicUrl(amStationSrc.Url))));
+                items.Add(("unlink",Loc.T("UnlinkAppleMusicSync"),()=>UnbindAppleMusicSource(m.Id)));
+            }
             items.Add(("copy",Loc.T("CopyPlaylistId"),()=>CopyId(m.Id)));
+        }
         if(Editable(m))
         {
             items.Add(("pencil",Loc.T("Rename"),()=>Prompt(Loc.T("RenamePlaylist"),Loc.T("NewName"),m.Title,Loc.T("Save"),value=>Run(async()=>{
@@ -405,6 +462,11 @@ public partial class MainWindow
                 if(Store.Prefs.SpotifySources.TryGetValue(m.Id,out var ss) && ss!=null && !ss.CustomTitle)
                 {
                     Store.Prefs.SpotifySources[m.Id]=ss with { CustomTitle=true };
+                    prefsChanged=true;
+                }
+                if(Store.Prefs.AppleMusicSources.TryGetValue(m.Id,out var ams) && ams!=null && !ams.CustomTitle)
+                {
+                    Store.Prefs.AppleMusicSources[m.Id]=ams with { CustomTitle=true };
                     prefsChanged=true;
                 }
                 if(prefsChanged)Store.SavePreferences();
@@ -441,6 +503,8 @@ public partial class MainWindow
         _library.RemoveAll(x=>x.Kind==ListKind.Mixer && x.Id==id);
         _stationData.Remove(id);
         Store.Snapshot.Remove(id);
+        if(Store.Prefs.AppleMusicSources.Remove(id))
+            Safe(Store.SavePreferences);
         var notice=Loc.T("PlaylistDeleted");
         bool active=Store.Stations.Any(s=>s.Id==id);
         if(active || Store.IsStationDisabled(id))
@@ -470,18 +534,31 @@ public partial class MainWindow
     }
     private void CopyId(string id)=>Safe(()=>{Clipboard.SetText(id);Notify(Loc.T("PlaylistIdCopied"));});
     private void ImportDialog()=>ImportDialog(null);
-    private void ImportDialog(Mix? existing,string link="")
+    private void ImportDialog(Mix? existing,string link="",bool autoAddToRadio=false)
     {
         if(!_api.SignedIn||Store.IsPersonal){Account();return;}
+        bool radioImport=autoAddToRadio && GameIntegrationEnabled;
         var source=new TextBox{MaxLength=2000,Text=link};
         var name=new TextBox{MaxLength=120};
         System.Windows.Automation.AutomationProperties.SetName(source,Loc.T("ImportUrlHint"));
         System.Windows.Automation.AutomationProperties.SetName(name,Loc.T("PlaylistName"));
         var nameField=V(Text(Loc.T("Name"),12.5,"Muted",550).Spaced(0,14,0,6),name);
         var pick=existing;
+        string? syncAccountTarget=null;
         void Follow()
         {
-            if(!GameIntegrationEnabled || pick!=null)return;
+            if(!GameIntegrationEnabled || pick!=null || syncAccountTarget!=null)return;
+            if(Format.IsAppleMusicPrivateLibraryUrl(source.Text))
+            {
+                Notify(Loc.T("AppleMusicPrivatePlaylistHint"));
+                return;
+            }
+            if(Format.TryParseAppleMusicPlaylistUrl(source.Text,out var amSf,out var amPid,out var amUrl))
+            {
+                EndDialog();
+                MirrorAppleMusicToRadio(amSf,amPid,amUrl);
+                return;
+            }
             if(Format.ParseSpotifyPlaylistId(source.Text) is {Length:22} spId)
             {
                 if(!SpotifyLinked){Notify(Loc.T("LinkSpotifyToImport"));return;}
@@ -502,37 +579,76 @@ public partial class MainWindow
         choose.Height=38;
         choose.Background=BrushFor("Input");
         choose.HorizontalContentAlignment=HorizontalAlignment.Stretch;
-        void SetMix(Mix? m)
+        void SetMix(Mix? m,string? targetProvider=null)
         {
             pick=m;
-            label.Text=m?.Title??Loc.T("CreateANewPlaylist");
+            syncAccountTarget=m==null ? targetProvider : null;
+            label.Text=m?.Title ?? (syncAccountTarget switch
+            {
+                "tidal"=>Loc.F("AppleMusicSyncToProvider","TIDAL"),
+                "spotify"=>Loc.F("AppleMusicSyncToProvider","Spotify"),
+                _=>Loc.T("CreateANewPlaylist")
+            });
             choose.Tip(Loc.T("Destination")+" · "+label.Text);
             nameField.Visibility=m==null?Visibility.Visible:Visibility.Collapsed;
             showFollow?.Invoke();
         }
         choose.Click+=(_,_)=>{
-            var options=new List<(string,string,Action)>{("plus",Loc.T("CreateANewPlaylist"),()=>SetMix(null))};
-            options.AddRange(_library.Where(m=>!IsRadioCopy(m.Id)).Select(m=>("list-music",m.Title,(Action)(()=>SetMix(m)))));
+            var options=new List<(string,string,Action)>{("plus",Loc.T("CreateANewPlaylist"),()=>SetMix(null,null))};
+            if(TidalLinked && TidalWritable)
+                options.Add(("refresh-cw",Loc.F("AppleMusicSyncToProvider","TIDAL"),()=>SetMix(null,"tidal")));
+            if(SpotifyLinked)
+                options.Add(("refresh-cw",Loc.F("AppleMusicSyncToProvider","Spotify"),()=>SetMix(null,"spotify")));
+            options.AddRange(_library.Where(m=>!IsRadioCopy(m.Id)).Select(m=>("list-music",m.Title,(Action)(()=>SetMix(m,null)))));
             Menu(choose,options.ToArray());
         };
         var view=V(Paragraph(Loc.T("ImportUrlHint")).Spaced(0,0,0,8),
             source,Text(Loc.T("Destination"),12.5,"Muted",550).Spaced(0,14,0,6),choose,nameField);
-        var submit=CollectionAction("Import",()=>{
+        var submit=CollectionAction(radioImport?"AddToRadio":"Import",()=>{
             var raw=source.Text.Trim();
+            string? customName=pick==null&&name.Text.Trim().Length>0?name.Text.Trim():null;
+            if(Format.IsAppleMusicPrivateLibraryUrl(raw))
+            {
+                Notify(Loc.T("AppleMusicPrivatePlaylistHint"));
+                return;
+            }
+            if(Format.TryParseAppleMusicPlaylistUrl(raw,out var amSf,out var amPid,out var amUrl))
+            {
+                EndDialog();
+                if(radioImport && pick==null && syncAccountTarget==null)
+                    MirrorAppleMusicToRadio(amSf,amPid,amUrl,forceResync:false,customTitle:customName);
+                else
+                    StartAppleMusicImport(amSf,amPid,amUrl,pick,customName,syncAccountTarget,radioImport);
+                return;
+            }
+            if(syncAccountTarget!=null)
+            {
+                Notify(Loc.T("AppleMusicAccountSyncOnlyForAppleMusic"));
+                return;
+            }
             if(Format.ParseSpotifyPlaylistId(raw) is {Length:22} spPlaylistId)
             {
                 if(!SpotifyLinked){Notify(Loc.T("LinkSpotifyToImport"));return;}
                 EndDialog();
-                StartSpotifyPlaylistImport(spPlaylistId,pick,pick==null&&name.Text.Trim().Length>0?name.Text.Trim():null);
+                if(radioImport && pick==null)
+                    MirrorSpotifyListToRadio(new Mix(spPlaylistId,customName??Loc.T("SpotifyPlaylist"),"",0,[],ListKind.SpotifyPlaylist));
+                else
+                    StartSpotifyPlaylistImport(spPlaylistId,pick,customName,radioImport);
+                return;
+            }
+            if(radioImport && pick==null && _api.CanSearchCatalog && MixerApi.PublicPlaylistId(raw,out var publicGuid))
+            {
+                EndDialog();
+                MirrorTidalListToRadio(new Mix(publicGuid,customName??Loc.T("TidalPlaylist"),"",0,[],ListKind.PublicPlaylist));
                 return;
             }
             if(!Uri.TryCreate(raw,UriKind.Absolute,out var uri) || uri.Scheme!="https" || uri.UserInfo!="" ||
                 uri.Host is not ("tidal.com" or "www.tidal.com" or "listen.tidal.com" or "www.youtube.com" or "youtube.com" or "music.youtube.com" or "m.youtube.com" or "youtu.be"))
             {Notify(Loc.T("InvalidImportUrl"));return;}
-            EndDialog();StartImport(raw,pick?.Id,pick==null&&name.Text.Trim().Length>0?name.Text.Trim():null);
-        },"import","Signal");
+            EndDialog();StartImport(raw,pick?.Id,customName,radioImport);
+        },radioImport?"radio":"import","Signal");
         var actions=H(submit);
-        if(GameIntegrationEnabled)
+        if(GameIntegrationEnabled && !radioImport)
         {
             var follow=CollectionAction("AddToRadio",StationCommand(Follow),"radio","Text").Spaced(8).Put(actions);
             var hint=Paragraph(Loc.T("FollowPlaylistHint"),12.5,"Muted").Spaced(0,12,0,0).Put(view);
@@ -540,16 +656,17 @@ public partial class MainWindow
             {
                 bool isTidalPublic=_api.CanSearchCatalog && MixerApi.PublicPlaylistId(source.Text,out _);
                 bool isSpotifyPublic=Format.ParseSpotifyPlaylistId(source.Text).Length==22;
-                follow.Visibility=hint.Visibility=GameIntegrationEnabled && pick==null && (isTidalPublic || isSpotifyPublic)
+                bool isAppleMusicPublic=_api.CanSearchCatalog && Format.TryParseAppleMusicPlaylistUrl(source.Text,out _,out _,out _);
+                follow.Visibility=hint.Visibility=GameIntegrationEnabled && pick==null && syncAccountTarget==null && (isTidalPublic || isSpotifyPublic || isAppleMusicPublic)
                     ? Visibility.Visible : Visibility.Collapsed;
             };
             source.TextChanged+=(_,_)=>showFollow?.Invoke();
         }
-        SetMix(existing);
+        SetMix(existing,null);
         actions.Spaced(0,18).Put(view);
-        Modal(Loc.T("ImportPlaylist"),view,486);source.Focus();
+        Modal(Loc.T(radioImport?"AddStation":"ImportPlaylist"),view,486);source.Focus();
     }
-    private void StartImport(string url,string? id,string? name)
+    private void StartImport(string url,string? id,string? name,bool autoAddToRadio=false)
     {
         var state=Paragraph(Loc.T("ReadingPlaylist"),14,"Text",600);
         var count=Paragraph(Loc.T("WaitingForTheServerToRespond"),13,"Muted").Spaced(0,6);
@@ -574,7 +691,17 @@ public partial class MainWindow
                     if(job.Status is "done" or "failed" or "cancelled" or "completed")
                     {
                         jobId="";EndDialog();
-                        if(job.Status is "done" or "completed"){await RefreshLibrary(_profileRevision);Notify(Loc.F("ImportCompleteFoundSkipped",Format.Count(job.Matched),job.Failed));}
+                        if(job.Status is "done" or "completed")
+                        {
+                            await RefreshLibrary(_profileRevision);
+                            if(autoAddToRadio && GameIntegrationEnabled)
+                            {
+                                string targetId=!string.IsNullOrEmpty(job.PlaylistId)?job.PlaylistId:(id??"");
+                                var created=_library.FirstOrDefault(m=>m.Kind==ListKind.Mixer && m.Id==targetId);
+                                if(created!=null && !OnWheel(created.Id))AddStation(created);
+                            }
+                            Notify(Loc.F("ImportCompleteFoundSkipped",Format.Count(job.Matched),job.Failed));
+                        }
                         else Notify(job.Status=="cancelled"?Loc.T("ImportCanceled"):Loc.T("ImportFailure"));
                         return;
                     }
@@ -624,10 +751,7 @@ public partial class MainWindow
         {
             AddAction("OpenById",OpenById,"link-2",1000);
             if(SupportsLibraryImport)
-            {
-                if(!startLibrary)AddAction("ImportUrl",ImportDialog,"import",1000);
                 AddAction("NewStation",()=>NewPlaylist(null,false),"plus",440);
-            }
         }
         bool canAdd=Store.Stations.Count<16;
         var add=AddAction("AddStation",AddStationDialog,"radio",0,canAdd?"Text":"Input");
@@ -691,11 +815,10 @@ public partial class MainWindow
             string key=station?.Id??"DJ_MIXER";
             bool active=!disabled && Store.LastStation==key;
             var mix=_stationData.GetValueOrDefault(key)??_library.FirstOrDefault(m=>m.Id==key);
+            var linked=dj?null:LinkedPlaylist(key);
             string title=dj?Store.MainStation:mix!=null?PlaylistLabel(mix):disabled?Loc.T("Station"):StationTitle(key);
             int count=mix==null || dj ? -1 : DisplayTrackCount(mix);
-            string duration=mix==null || dj ? "" : mix.Tracks.Count<mix.Total
-                ? PlaylistTimeTotal(mix.Tracks.Where(IsTrackAvailable).Sum(t=>Math.Max(0L,t.Seconds)),partial:true)
-                : PlaylistTime(mix.Tracks.Where(IsTrackAvailable).ToList());
+            string duration=dj ? "" : PlaylistDisplayDuration(mix,linked);
             hasCounts|=count>=0;
             hasTimes|=duration.Length>0;
             string detail=dj?Loc.T("DynamicMix"):count<0?Loc.T("Station"):Format.Count(count);
@@ -710,7 +833,6 @@ public partial class MainWindow
             var art=dj?Card(Logo(24,"Text"),2,"Input").SizeTo(42,42):MixArt(mix,42);
             art.HorizontalAlignment=HorizontalAlignment.Left;
             art.Put(info);
-            var linked=LinkedPlaylist(key);
             var subtitle=Text(summary,12,"Muted").Spaced(0,3);
             if(count>=0)
             {
@@ -721,6 +843,7 @@ public partial class MainWindow
                 bool separateColumns=false;
                 bool isStoredSpotifyMirror=OwnRadioList(key) && (Store.Prefs.SpotifySources.ContainsKey(key) || Store.Prefs.SpotifyMirrors.ContainsValue(key));
                 bool isStoredTidalMirror=OwnRadioList(key) && (Store.Prefs.StationSources.ContainsKey(key) || Store.Prefs.TidalMirrors.ContainsValue(key));
+                bool isStoredAppleMusic=OwnRadioList(key) && AppleMusicSourceOf(key)!=null;
                 string provider=linked switch
                 {
                     {Kind:ListKind.SpotifyPlaylist,Owned:true}=>Loc.T("MySpotifyStation"),
@@ -728,8 +851,10 @@ public partial class MainWindow
                     {Kind:ListKind.SpotifyFavorites or ListKind.SpotifyPlaylist}=>"Spotify",
                     {Kind:ListKind.Personal,Owned:true}=>Loc.T("MyTidalStation"),
                     {Kind:ListKind.PublicPlaylist} or {Kind:ListKind.Personal,Owned:false}=>Loc.T("FollowedStation"),
+                    {Kind:ListKind.AppleMusicPlaylist}=>"Apple Music",
                     not null=>"TIDAL",
-                    _=>isStoredSpotifyMirror || mix?.Kind is ListKind.SpotifyFavorites or ListKind.SpotifyPlaylist?"Spotify":
+                    _=>isStoredAppleMusic?"Apple Music":
+                       isStoredSpotifyMirror || mix?.Kind is ListKind.SpotifyFavorites or ListKind.SpotifyPlaylist?"Spotify":
                        isStoredTidalMirror || mix?.Kind is ListKind.Personal or ListKind.Favorites or ListKind.PublicPlaylist?"TIDAL":"ONDA"
                 };
                 var compact=provider+" · "+detail;
@@ -859,6 +984,38 @@ public partial class MainWindow
         }
         Fit(Body.ActualWidth);
         content.SizeChanged+=(_,e)=>{if(e.WidthChanged)Fit(e.NewSize.Width);};
+        if(GameIntegrationEnabled && !_isolated && _api.SignedIn && !_api.Personal && !_api.UsesV2 &&
+           Store.Stations.Concat(Store.Prefs.DisabledStations).Any(s=>StationNeedsDetails(s.Id)))
+            Run(()=>LoadStationDetails(_profileRevision,GameIntegrationToken),true);
+    }
+
+    private string PlaylistDisplayDuration(Mix? mix,Mix? fallback=null)
+    {
+        string FromMix(Mix? item)
+        {
+            if(item==null)return "";
+            if(item.Tracks.Count>0 && (item.Total<=0 || item.Tracks.Count>=item.Total))
+            {
+                string computed=PlaylistTime(item.Tracks.Where(IsTrackAvailable));
+                if(computed.Length>0)return computed;
+            }
+            if(item.DurationSeconds>0)
+                return PlaylistTimeTotal(item.DurationSeconds,partial:false);
+            return "";
+        }
+        if(FromMix(mix) is {Length:>0} primary)return primary;
+        if(FromMix(fallback) is {Length:>0} linkedTime)return linkedTime;
+        if(mix is {Tracks.Count:>0})
+        {
+            long partialSec=mix.Tracks.Where(IsTrackAvailable).Sum(t=>Math.Max(0L,t.Seconds));
+            if(partialSec>0)return PlaylistTimeTotal(partialSec,partial:true);
+        }
+        if(fallback is {Tracks.Count:>0})
+        {
+            long partialSec=fallback.Tracks.Where(IsTrackAvailable).Sum(t=>Math.Max(0L,t.Seconds));
+            if(partialSec>0)return PlaylistTimeTotal(partialSec,partial:true);
+        }
+        return "";
     }
     // Context menus live in their own WPF popup. Invalidate commands captured
     // before a mode or profile change, even if game integration was re-enabled.
@@ -947,6 +1104,11 @@ public partial class MainWindow
                     Store.Prefs.SpotifySources[key]=ss with { CustomTitle=true };
                     prefsChanged=true;
                 }
+                if(Store.Prefs.AppleMusicSources.TryGetValue(key,out var ams) && ams!=null && !ams.CustomTitle)
+                {
+                    Store.Prefs.AppleMusicSources[key]=ams with { CustomTitle=true };
+                    prefsChanged=true;
+                }
                 if(prefsChanged)Store.SavePreferences();
                 PresentStation(saved);
                 if(_page==Page.Library)LibraryPage();
@@ -1025,18 +1187,22 @@ public partial class MainWindow
     {
         if(!GameIntegrationEnabled)return;
         if(!_api.SignedIn){Account();return;}
+        bool AlreadyOnRadio(Mix mix)=>OnWheel(mix.Id) || (RadioIdFor(mix) is {} radioId && OnWheel(radioId));
         var choicesList=new List<Mix>();
         if(TidalLinked)
         {
-            if(TidalFavoritesDisplayCount>0)choicesList.Add(CurrentTidalFavoritesMix());
-            choicesList.AddRange(_tidalLibrary);
+            if(TidalFavoritesDisplayCount>0 && CurrentTidalFavoritesMix() is {} tidalFav && !AlreadyOnRadio(tidalFav))
+                choicesList.Add(tidalFav);
+            choicesList.AddRange(_tidalLibrary.Where(m=>!AlreadyOnRadio(m)));
         }
         if(SpotifyLinked)
         {
-            if(SpotifyFavoritesDisplayCount>0)choicesList.Add(CurrentSpotifyFavoritesMix());
-            choicesList.AddRange(_spotifyLibrary);
+            if(SpotifyFavoritesDisplayCount>0 && CurrentSpotifyFavoritesMix() is {} spotifyFav && !AlreadyOnRadio(spotifyFav))
+                choicesList.Add(spotifyFav);
+            choicesList.AddRange(_spotifyLibrary.Where(m=>!AlreadyOnRadio(m)));
         }
-        choicesList.AddRange(_library.Where(m=>Store.Stations.All(s=>s.Id!=m.Id) && CanUseStation(m) && !IsRadioCopy(m.Id)));
+        choicesList.AddRange(_library.Where(m=>!AlreadyOnRadio(m) && CanUseStation(m) && !IsRadioCopy(m.Id) &&
+            ((!TidalLinked && !SpotifyLinked) || AppleMusicSourceOf(m.Id)!=null)));
         var wrapper=V(Paragraph(Loc.T("StationSlotHint")).Spaced(0,0,0,12));
         var choices=V();
         foreach(var m in choicesList)
@@ -1046,7 +1212,10 @@ public partial class MainWindow
             var row=GridOf("48 * 28");
             CollectionArt(m,38).Put(row).HorizontalAlignment=HorizontalAlignment.Left;
             string title=PlaylistLabel(m);
-            string detail=(isTidal?"TIDAL":isSpotify?"Spotify":"ONDA")+"  ·  "+Format.Count(DisplayTrackCount(m));
+            string provider=isTidal?(AppleMusicLinkOf(m)!=null?"Apple Music · TIDAL":"TIDAL")
+                :isSpotify?(AppleMusicLinkOf(m)!=null?"Apple Music · Spotify":"Spotify")
+                :(AppleMusicSourceOf(m.Id)!=null?"Apple Music · ONDA":"ONDA");
+            string detail=provider+"  ·  "+Format.Count(DisplayTrackCount(m));
             V(Text(title,13.5,"Text",600),Text(detail,12,"Muted").Spaced(0,2)).Put(row,1).VerticalAlignment=VerticalAlignment.Center;
             Icon("plus",18,isTidal||isSpotify?"Signal":"Muted").Put(row,2);
             var b=ButtonOf(row,()=>{EndDialog();if(isTidal)MirrorTidalListToRadio(m);else if(isSpotify)MirrorSpotifyListToRadio(m);else AddStation(m);},title+"\n"+detail);
@@ -1061,6 +1230,16 @@ public partial class MainWindow
         var extra=H(
             CollectionAction("StationIdOrLink",()=>{
                 EndDialog();Prompt(Loc.T("AddStation"),Loc.T("StationIdHint"),"",Loc.T("Add"),id=>RunStationCommand(async token=>{
+                    if(Format.IsAppleMusicPrivateLibraryUrl(id))
+                    {
+                        Notify(Loc.T("AppleMusicPrivatePlaylistHint"));
+                        return;
+                    }
+                    if(Format.TryParseAppleMusicPlaylistUrl(id,out var amSf,out var amPid,out var amUrl))
+                    {
+                        MirrorAppleMusicToRadio(amSf,amPid,amUrl);
+                        return;
+                    }
                     if(Format.ParseSpotifyPlaylistId(id) is {Length:22} spPid)
                     {
                         if(!SpotifyLinked){Notify(Loc.T("LinkSpotifyToImport"));return;}
@@ -1078,7 +1257,7 @@ public partial class MainWindow
                     if(!token.IsCancellationRequested && ReferenceEquals(api,_api))AddStation(found);
                 }),512);
             },"link-2","Text"),
-            CollectionAction("ImportFromUrl",()=>{EndDialog();ImportDialog();},"import").Spaced(8)
+            CollectionAction("ImportFromUrl",()=>{EndDialog();ImportDialog(null,"",autoAddToRadio:true);},"import").Spaced(8)
         );
         extra.Spaced(0,12).Put(wrapper);
         Modal(Loc.T("AddStation"),wrapper);

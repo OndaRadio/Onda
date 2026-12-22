@@ -17,9 +17,20 @@ internal sealed class ClientVersionRevokedException(string message, string? minV
     internal string? MinVersion { get; } = minVersion;
 }
 
+internal enum AttestationUnavailableReason
+{
+    None,
+    NotSupported,
+    MissingLibrary,
+    UnsafePath,
+    LoadFailed,
+    HostMismatch
+}
+
 internal interface IClientAttestation
 {
     bool IsAvailable { get; }
+    AttestationUnavailableReason UnavailableReason => IsAvailable ? AttestationUnavailableReason.None : AttestationUnavailableReason.NotSupported;
     bool TryGetInfo(out AttestationInfo info);
     string SignChallengeJson(string nonce, long timestampUnix);
     string CreateDpopProof(string method, string htu, string? accessToken = null, string? dpopNonce = null, long? iatUnix = null);
@@ -147,6 +158,7 @@ internal sealed class NativeClientAttestation : IClientAttestation
         public SignDpopFn? SignDpop;
         public AttestationInfo? Info;
         public volatile bool Available;
+        public volatile int Reason;
     }
 
     internal static readonly NativeClientAttestation Instance = new();
@@ -158,6 +170,9 @@ internal sealed class NativeClientAttestation : IClientAttestation
     }
 
     public bool IsAvailable => _state.Value.Available;
+    public AttestationUnavailableReason UnavailableReason => _state.Value.Available
+        ? AttestationUnavailableReason.None
+        : (AttestationUnavailableReason)_state.Value.Reason;
 
     public bool TryGetInfo(out AttestationInfo info)
     {
@@ -215,6 +230,7 @@ internal sealed class NativeClientAttestation : IClientAttestation
                 if (rc == HostVerificationFailed)
                 {
                     state.Available = false;
+                    state.Reason = (int)AttestationUnavailableReason.HostMismatch;
                     throw new InvalidOperationException($"{operation} rejected host integrity ({rc}).");
                 }
                 if (rc != 0)
@@ -275,18 +291,29 @@ internal sealed class NativeClientAttestation : IClientAttestation
 
     private static LoadedNative LoadAndProbe()
     {
-        var state = new LoadedNative();
+        var state = new LoadedNative { Reason = (int)AttestationUnavailableReason.LoadFailed };
         try
         {
             string baseDir = AppContext.BaseDirectory;
-            if (string.IsNullOrWhiteSpace(baseDir)) return state;
+            if (string.IsNullOrWhiteSpace(baseDir)) { state.Reason = (int)AttestationUnavailableReason.UnsafePath; return state; }
             baseDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(baseDir));
             if (HasUnsafeAncestors(baseDir) || HasReparseOrDevice(baseDir, requireFile: false))
+            {
+                state.Reason = (int)AttestationUnavailableReason.UnsafePath;
                 return state;
+            }
 
             string dllPath = Path.Combine(baseDir, LibraryName);
-            if (!File.Exists(dllPath) || HasReparseOrDevice(dllPath, requireFile: true))
+            if (!File.Exists(dllPath))
+            {
+                state.Reason = (int)AttestationUnavailableReason.MissingLibrary;
                 return state;
+            }
+            if (HasReparseOrDevice(dllPath, requireFile: true))
+            {
+                state.Reason = (int)AttestationUnavailableReason.UnsafePath;
+                return state;
+            }
 
             // Load strictly from the verified AppContext.BaseDirectory full path.
             // First try LOAD_LIBRARY_SEARCH_APPLICATION_DIR; if an OS crypto DLL in System32
@@ -295,12 +322,16 @@ internal sealed class NativeClientAttestation : IClientAttestation
             if (handle == IntPtr.Zero)
                 handle = LoadLibraryExW(dllPath, IntPtr.Zero, LoadLibrarySearchApplicationDir | LoadLibrarySearchSystem32);
             if (handle == IntPtr.Zero)
+            {
+                state.Reason = (int)AttestationUnavailableReason.LoadFailed;
                 return state;
+            }
 
             if (!NativeLibrary.TryGetExport(handle, "OndaAttest_GetInfo", out IntPtr getInfoPtr) ||
                 !NativeLibrary.TryGetExport(handle, "OndaAttest_SignChallenge", out IntPtr signChallengePtr) ||
                 !NativeLibrary.TryGetExport(handle, "OndaAttest_SignDpop", out IntPtr signDpopPtr))
             {
+                state.Reason = (int)AttestationUnavailableReason.LoadFailed;
                 NativeLibrary.Free(handle);
                 return state;
             }
@@ -317,6 +348,7 @@ internal sealed class NativeClientAttestation : IClientAttestation
                 int rc = state.GetInfo(null, buf, buf.Length, out int outLen);
                 if (rc != 0 || outLen <= 0 || outLen > buf.Length)
                 {
+                    state.Reason = (int)(rc == HostVerificationFailed ? AttestationUnavailableReason.HostMismatch : AttestationUnavailableReason.LoadFailed);
                     state.Handle = IntPtr.Zero;
                     state.GetInfo = null;
                     state.SignChallenge = null;
@@ -327,6 +359,7 @@ internal sealed class NativeClientAttestation : IClientAttestation
                 while (outLen > 0 && buf[outLen - 1] == 0) outLen--;
                 if (outLen == 0)
                 {
+                    state.Reason = (int)AttestationUnavailableReason.LoadFailed;
                     state.Handle = IntPtr.Zero;
                     NativeLibrary.Free(handle);
                     return state;
@@ -335,6 +368,7 @@ internal sealed class NativeClientAttestation : IClientAttestation
                 var parsed = ClientAttestation.ParseInfoJson(json);
                 if (!parsed.HostVerified || string.IsNullOrEmpty(parsed.Jkt))
                 {
+                    state.Reason = (int)AttestationUnavailableReason.HostMismatch;
                     state.Handle = IntPtr.Zero;
                     state.GetInfo = null;
                     state.SignChallenge = null;
@@ -343,6 +377,7 @@ internal sealed class NativeClientAttestation : IClientAttestation
                     return state;
                 }
                 state.Info = parsed;
+                state.Reason = (int)AttestationUnavailableReason.None;
                 state.Available = true;
                 return state;
             }

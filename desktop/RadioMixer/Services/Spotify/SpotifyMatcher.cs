@@ -1207,13 +1207,16 @@ internal sealed class SpotifyMatcher
 
     private static Track StampTidalTrack(Track tidal, SpotifyTrackInfo sp)
     {
-        string validSpCover = Format.SpotifyCoverUrl(sp.CoverUrl);
+        bool isRealSpotify = Format.ParseSpotifyTrackId(sp.Uri).Length == 22;
+        string validExternalCover = Format.SpotifyCoverUrl(sp.CoverUrl) is { Length: > 0 } spCover
+            ? spCover
+            : Format.AppleMusicCoverUrl(sp.CoverUrl);
         return tidal with
         {
-            Cover = tidal.Cover.Length > 0 ? tidal.Cover : validSpCover,
-            SpotifyUri = sp.Uri,
+            Cover = tidal.Cover.Length > 0 ? tidal.Cover : validExternalCover,
+            SpotifyUri = isRealSpotify ? sp.Uri : tidal.SpotifyUri,
             Isrc = sp.Isrc ?? tidal.Isrc,
-            ExternalCover = validSpCover.Length > 0 ? validSpCover : tidal.ExternalCover,
+            ExternalCover = validExternalCover.Length > 0 ? validExternalCover : tidal.ExternalCover,
             AddedAt = sp.AddedAt ?? tidal.AddedAt
         };
     }
@@ -1221,21 +1224,27 @@ internal sealed class SpotifyMatcher
     private void RecordBidirectionalMatch(SpotifyTrackInfo sp, Track tidal)
     {
         if (tidal.Id <= 0 || string.IsNullOrEmpty(sp.Uri)) return;
+        bool isRealSpotify = Format.ParseSpotifyTrackId(sp.Uri).Length == 22;
         string isrc = Format.NormalizeIsrc(sp.Isrc) is { Length: > 0 } s ? s : Format.NormalizeIsrc(tidal.Isrc);
         var entry = new SpotifyMatchEntry(sp.Uri, tidal.Id, isrc.Length > 0 ? isrc : null, tidal, DateTimeOffset.UtcNow);
 
         lock (_gate)
         {
             _spotifyToTidal[sp.Uri] = entry;
-            _tidalToSpotifyUri[tidal.Id] = sp.Uri;
-            _tidalToSpotifyTrack[tidal.Id] = isrc.Length > 0 && string.IsNullOrEmpty(sp.Isrc) ? sp with { Isrc = isrc } : sp;
+            if (isRealSpotify)
+            {
+                _tidalToSpotifyUri[tidal.Id] = sp.Uri;
+                _tidalToSpotifyTrack[tidal.Id] = isrc.Length > 0 && string.IsNullOrEmpty(sp.Isrc) ? sp with { Isrc = isrc } : sp;
+            }
             if (isrc.Length > 0)
             {
                 _isrcToTidal[isrc] = entry;
-                _isrcToSpotify[isrc] = _tidalToSpotifyTrack[tidal.Id];
+                if (isRealSpotify)
+                    _isrcToSpotify[isrc] = _tidalToSpotifyTrack[tidal.Id];
             }
             _tidalMisses.Remove(sp.Uri);
-            _spotifyMisses.Remove(SpotifyMissKey(tidal));
+            if (isRealSpotify)
+                _spotifyMisses.Remove(SpotifyMissKey(tidal));
             _dirty = true;
         }
     }

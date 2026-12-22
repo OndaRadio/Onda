@@ -128,8 +128,78 @@ internal static class Format
         return uri;
     }
     public static Uri? SpotifyBrowserUri(string? url) => SpotifyWebUrl(url);
-    public static bool IsCoverKey(string? raw) => AlbumSlug(raw).Length > 0 || SpotifyCoverUrl(raw).Length > 0;
-    public static string CoverKey(string? raw) => AlbumSlug(raw) is { Length: > 0 } slug ? slug : SpotifyCoverUrl(raw);
+    public static string AppleMusicCoverUrl(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url)) return "";
+        var trimmed = url.Trim()
+            .Replace("{w}", "640", StringComparison.Ordinal)
+            .Replace("{h}", "640", StringComparison.Ordinal)
+            .Replace("{f}", "jpg", StringComparison.Ordinal);
+        if (trimmed.Length > 768 || trimmed.Contains("..", StringComparison.Ordinal) || trimmed.Contains('\\')) return "";
+        for (int i = 0; i < trimmed.Length; i++)
+            if (char.IsControl(trimmed[i])) return "";
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri)) return "";
+        if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)) return "";
+        if (!uri.IsDefaultPort) return "";
+        if (!string.IsNullOrEmpty(uri.UserInfo) || !string.IsNullOrEmpty(uri.Fragment)) return "";
+        if (!Regex.IsMatch(uri.Host, @"^is[1-5]-ssl\.mzstatic\.com\z", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
+            return "";
+        string path = uri.AbsolutePath;
+        if (!path.StartsWith("/image/thumb/", StringComparison.Ordinal) || path.Contains("..", StringComparison.Ordinal) ||
+            !Regex.IsMatch(path, @"^/[A-Za-z0-9/_\-\.]{1,384}\z", RegexOptions.CultureInvariant))
+            return "";
+        string query = path.StartsWith("/image/thumb/gen/", StringComparison.Ordinal) ? uri.Query : "";
+        if (!string.IsNullOrEmpty(query) && !Regex.IsMatch(query, @"^\?[A-Za-z0-9\-_=&%+\./]{1,512}\z", RegexOptions.CultureInvariant))
+            query = "";
+        return $"https://{uri.Host.ToLowerInvariant()}{path}{query}";
+    }
+    public static bool IsAppleMusicStorefront(string? raw) =>
+        raw is { Length: 2 } && char.IsAsciiLetter(raw[0]) && char.IsAsciiLetter(raw[1]);
+    public static bool IsAppleMusicPlaylistId(string? raw) =>
+        raw is { Length: >= 6 and <= 96 } &&
+        Regex.IsMatch(raw, @"^pl\.[A-Za-z0-9._-]{3,90}\z", RegexOptions.CultureInvariant);
+    public static bool IsAppleMusicPrivateLibraryUrl(string? input)
+    {
+        if (string.IsNullOrWhiteSpace(input)) return false;
+        var s = input.Trim();
+        if (s.Length > 1024 || !Uri.TryCreate(s, UriKind.Absolute, out var uri)) return false;
+        if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) || !uri.IsDefaultPort) return false;
+        if (!string.Equals(uri.Host, "music.apple.com", StringComparison.OrdinalIgnoreCase)) return false;
+        return Regex.IsMatch(uri.AbsolutePath, @"^/(?:[A-Za-z]{2}/)?library/playlist/p\.[A-Za-z0-9._-]{4,96}/?\z", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    }
+    public static bool TryParseAppleMusicPlaylistUrl(string? input, out string storefront, out string playlistId, out string canonicalUrl)
+    {
+        storefront = "";
+        playlistId = "";
+        canonicalUrl = "";
+        if (string.IsNullOrWhiteSpace(input)) return false;
+        var trimmed = input.Trim();
+        if (trimmed.Length > 1024 || trimmed.Contains("..", StringComparison.Ordinal)) return false;
+        for (int i = 0; i < trimmed.Length; i++)
+        {
+            char c = trimmed[i];
+            if (char.IsControl(c) || char.IsWhiteSpace(c) || c is '\\' or '"' or '\'' or '<' or '>' or '`' or '|' or ';' or '^' or '$')
+                return false;
+        }
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri)) return false;
+        if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) || !uri.IsDefaultPort) return false;
+        if (uri.HostNameType != UriHostNameType.Dns || !string.IsNullOrEmpty(uri.UserInfo)) return false;
+        if (!string.Equals(uri.Host, "music.apple.com", StringComparison.OrdinalIgnoreCase)) return false;
+        var m = Regex.Match(uri.AbsolutePath, @"^/(?:([A-Za-z]{2})/)?playlist/(?:[^/]+/)?(pl\.[A-Za-z0-9._-]{3,90})/?\z", RegexOptions.CultureInvariant);
+        if (!m.Success) return false;
+        string sf = m.Groups[1].Success ? m.Groups[1].Value.ToLowerInvariant() : "us";
+        string pid = m.Groups[2].Value;
+        if (!IsAppleMusicStorefront(sf) || !IsAppleMusicPlaylistId(pid)) return false;
+        storefront = sf;
+        playlistId = pid;
+        canonicalUrl = $"https://music.apple.com/{sf}/playlist/{pid}";
+        return true;
+    }
+    public static Uri? AppleMusicWebUrl(string? url) =>
+        TryParseAppleMusicPlaylistUrl(url, out _, out _, out string canonical) ? new Uri(canonical) : null;
+    public static bool IsCoverKey(string? raw) => AlbumSlug(raw).Length > 0 || SpotifyCoverUrl(raw).Length > 0 || AppleMusicCoverUrl(raw).Length > 0;
+    public static string CoverKey(string? raw) => AlbumSlug(raw) is { Length: > 0 } slug ? slug :
+        SpotifyCoverUrl(raw) is { Length: > 0 } sp ? sp : AppleMusicCoverUrl(raw);
     public static string ParseSpotifyPlaylistId(string? input)
     {
         if (string.IsNullOrWhiteSpace(input)) return "";
@@ -193,6 +263,8 @@ internal static class Element
         root.Get(key) is {ValueKind: JsonValueKind.String or JsonValueKind.Number} node && !string.IsNullOrWhiteSpace(node.ToString()) ? node.ToString() : fallback;
     public static int Num(this JsonElement root, string key, int fallback = 0) =>
         int.TryParse(root.Str(key), out var number) ? number : fallback;
+    public static long Long(this JsonElement root, string key, long fallback = 0) =>
+        long.TryParse(root.Str(key), NumberStyles.Integer, CultureInfo.InvariantCulture, out var number) ? number : fallback;
     public static bool Yes(this JsonElement root, string key) => root.Get(key).ValueKind == JsonValueKind.True;
     public static IEnumerable<JsonElement> Items(this JsonElement node) =>
         node.ValueKind == JsonValueKind.Array ? node.EnumerateArray() : Enumerable.Empty<JsonElement>();
@@ -340,13 +412,15 @@ internal sealed record Track(long Id, string Title, string Artist, string Album 
     public static List<Track> Read(JsonElement list) => list.Items().Select(Parse).OfType<Track>().ToList();
 }
 
-internal enum ListKind { Mixer, Album, PublicPlaylist, Personal, Favorites, History, Queue, Local, Radio, SpotifyFavorites, SpotifyPlaylist }
+internal enum ListKind { Mixer, Album, PublicPlaylist, Personal, Favorites, History, Queue, Local, Radio, SpotifyFavorites, SpotifyPlaylist, AppleMusicPlaylist }
 internal sealed record Mix(string Id, string Title, string Cover, int Total, List<Track> Tracks, ListKind Kind = ListKind.Mixer, string Description = "", string[]? Covers = null)
 {
     // The existing mirror lookup stores this name. Only translate its display label.
     internal const string FavoritesMirrorTitle = "Preferiti TIDAL";
     public bool? Owned {get;init;}
     public string Revision {get;init;}="";
+    [JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingDefault)]
+    public long DurationSeconds {get;init;}
     [JsonIgnore] public string Curator {get;init;}="";
     [JsonIgnore] public bool IsEditorial {get;init;}
     [JsonIgnore] public bool PublicPlaylist {get;init;}
@@ -381,6 +455,7 @@ internal sealed record Mix(string Id, string Title, string Cover, int Total, Lis
                 author="ONDA";
         }
         int rawCount = row.Num("trackCount",row.Num("numberOfTracks",row.Num("totalNumberOfItems")));
+        long rawDuration = ParseCollectionDurationSeconds(row);
         return new Mix(id, Format.SafeTitle(row.Str("name",row.Str("title",id)), 130),
             cover.Length>0 ? cover : covers.FirstOrDefault() ?? tracks.FirstOrDefault()?.Cover ?? "",
             Math.Max(tracks.Count,rawCount),
@@ -391,6 +466,7 @@ internal sealed record Mix(string Id, string Title, string Cover, int Total, Lis
             PublicPlaylist=row.Yes("publicPlaylist"),
             Owned=row.Get("owned").ValueKind is JsonValueKind.True or JsonValueKind.False ? row.Yes("owned") : null,
             Revision=Format.SafeTitle(row.Str("revision",row.Str("lastUpdated")),80),
+            DurationSeconds=rawDuration,
             AlbumArtist=albumArtist,
             Explicit=kind==ListKind.Album && row.Yes("explicit"),
             Unavailable=kind==ListKind.Album && RadioMixer.Services.CatalogAvailability.IsUnavailable(row),
@@ -398,6 +474,20 @@ internal sealed record Mix(string Id, string Title, string Cover, int Total, Lis
                 RadioMixer.Services.CatalogAvailability.IsSpatialOnly(row),
             ProviderTotal=rawCount
         };
+    }
+
+    private static long ParseCollectionDurationSeconds(JsonElement row)
+    {
+        long seconds = row.Long("duration");
+        if (seconds <= 0) seconds = row.Long("totalDuration");
+        if (seconds <= 0) seconds = row.Long("durationSeconds");
+        if (seconds > 0) return Math.Min(seconds, 86_400_000L);
+        if (row.Str("duration") is { Length: > 1 and <= 64 } iso && iso[0] == 'P')
+        {
+            try { return (long)Math.Clamp(System.Xml.XmlConvert.ToTimeSpan(iso).TotalSeconds, 0, 86_400_000d); }
+            catch (Exception e) when (e is FormatException or OverflowException) { }
+        }
+        return 0;
     }
 }
 internal sealed record Station(string Id, bool Shuffle);
@@ -624,3 +714,32 @@ internal sealed class SpotifyWriteException(string message, int statusCode = 0) 
 {
     public int StatusCode {get;} = statusCode;
 }
+
+internal sealed record AppleMusicTrackInfo(
+    string Id,
+    string Title,
+    string Artist,
+    string Album = "",
+    int DurationMs = 0,
+    string? Isrc = null,
+    string CoverUrl = "",
+    bool Explicit = false)
+{
+    [JsonIgnore] public int Seconds => DurationMs > 0 ? (int)Math.Clamp((DurationMs + 500L) / 1000L, 1, 86400) : 0;
+}
+
+internal sealed record AppleMusicPlaylistInfo(
+    string Storefront,
+    string Id,
+    string Url,
+    string Name,
+    string CuratorName = "",
+    string Description = "",
+    string CoverUrl = "",
+    string LastModified = "",
+    int TrackCount = 0);
+
+internal sealed record RemotePlaylistFolder(
+    string Id,
+    string Name,
+    IReadOnlyList<string> PlaylistIds);

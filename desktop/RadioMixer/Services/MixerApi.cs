@@ -419,6 +419,115 @@ internal sealed partial class MixerApi : IDisposable
         return new UserInfo(j.Str("id"),Format.SafeTitle(name,72),Format.SafeTitle(j.Str("email"),220),
             Origin==Endpoints.Existing && j.Yes("isOwner"));
     }
+    private HumanError MapGoogleLoginFailure(HttpStatusCode status, string errCode)
+    {
+        if (status == HttpStatusCode.TooManyRequests)
+            return new HumanError(Loc.T("RequestsLimited"));
+        if (status is HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout)
+            return new HumanError(Loc.T("GoogleVerificationUnavailable"));
+        bool attestationRequired =
+            errCode.Equals("official_client_required", StringComparison.OrdinalIgnoreCase) ||
+            errCode.Equals("attestation_required", StringComparison.OrdinalIgnoreCase) ||
+            errCode.Equals("untrusted_client", StringComparison.OrdinalIgnoreCase);
+        if (attestationRequired || (!_attestation.IsAvailable && status == HttpStatusCode.Forbidden && _attestation.UnavailableReason != AttestationUnavailableReason.NotSupported))
+        {
+            return new HumanError(_attestation.UnavailableReason switch
+            {
+                AttestationUnavailableReason.MissingLibrary => Loc.T("GoogleAttestationMissing"),
+                AttestationUnavailableReason.HostMismatch => Loc.T("GoogleAttestationMismatch"),
+                AttestationUnavailableReason.LoadFailed or AttestationUnavailableReason.UnsafePath => Loc.T("GoogleAttestationBlocked"),
+                _ => Loc.T("GoogleAttestationRequired")
+            });
+        }
+        if (status == HttpStatusCode.Forbidden &&
+            (errCode.Equals("banned", StringComparison.OrdinalIgnoreCase) ||
+             errCode.Equals("account_banned", StringComparison.OrdinalIgnoreCase) ||
+             errCode.Equals("ip_banned", StringComparison.OrdinalIgnoreCase) ||
+             errCode.Equals("access_denied", StringComparison.OrdinalIgnoreCase)))
+        {
+            return new HumanError(Loc.T("ProfileAccessDenied"));
+        }
+        if (status is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+            return new HumanError(Loc.T("GoogleConfirmationRejected"));
+        return new HumanError(Loc.T("GoogleVerificationUnavailable"));
+    }
+
+    private static bool IsRecoverableAttestationRetry(HttpStatusCode status, string errCode) =>
+        status is HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout ||
+        (status is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden &&
+         (errCode.Equals("attestation_expired", StringComparison.OrdinalIgnoreCase) ||
+          errCode.Equals("replay_detected", StringComparison.OrdinalIgnoreCase) ||
+          errCode.Equals("invalid_attestation", StringComparison.OrdinalIgnoreCase)));
+
+    private async Task<UserSession> PostGoogleLoginAsync(
+        string path,
+        Func<JsonElement, object> attestedPayload,
+        object fallbackPayload,
+        CancellationToken token)
+    {
+        if (_attestation.IsAvailable)
+        {
+            for (int round = 0; round < 2; round++)
+            {
+                try
+                {
+                    var (supported, attestation) = await RequestAttestationChallengeAsync(token).ConfigureAwait(false);
+                    if (!supported) break;
+                    var (status, bytes) = await SendAttestedPostAsync(
+                        path, attestedPayload(attestation), null, null, attachDpop: true, token).ConfigureAwait(false);
+                    if ((int)status is >= 200 and <= 299)
+                    {
+                        var doc = bytes.Length == 0 ? default : JsonSerializer.Deserialize<JsonElement>(bytes, Workspace.Json);
+                        _useDpop = true;
+                        return AcceptLogin(doc);
+                    }
+                    string errCode = TryExtractErrorCode(bytes);
+                    if (round == 0 && IsRecoverableAttestationRetry(status, errCode))
+                    {
+                        await Task.Delay((int)status >= 500 ? 600 : 250, token).ConfigureAwait(false);
+                        continue;
+                    }
+                    throw MapGoogleLoginFailure(status, errCode);
+                }
+                catch (ClientVersionRevokedException) { throw; }
+                catch (HumanError) { throw; }
+                catch (HttpRequestException ex) when (round == 0 && ex.StatusCode is null or HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout)
+                {
+                    await Task.Delay(600, token).ConfigureAwait(false);
+                }
+            }
+        }
+
+        _useDpop = false;
+        for (int round = 0; round < 2; round++)
+        {
+            try
+            {
+                var (status, bytes) = await SendAttestedPostAsync(
+                    path, fallbackPayload, null, null, attachDpop: false, token).ConfigureAwait(false);
+                if ((int)status is >= 200 and <= 299)
+                {
+                    var doc = bytes.Length == 0 ? default : JsonSerializer.Deserialize<JsonElement>(bytes, Workspace.Json);
+                    return AcceptLogin(doc);
+                }
+                string errCode = TryExtractErrorCode(bytes);
+                if (round == 0 && status is HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout)
+                {
+                    await Task.Delay(600, token).ConfigureAwait(false);
+                    continue;
+                }
+                throw MapGoogleLoginFailure(status, errCode);
+            }
+            catch (ClientVersionRevokedException) { throw; }
+            catch (HumanError) { throw; }
+            catch (HttpRequestException ex) when (round == 0 && ex.StatusCode is null or HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout)
+            {
+                await Task.Delay(600, token).ConfigureAwait(false);
+            }
+        }
+        throw new HumanError(Loc.T("GoogleVerificationUnavailable"));
+    }
+
     public async Task<UserSession> Google(CancellationToken ct, Action<Uri>? open=null, bool preferSite=false)
     {
         if(Personal) throw new HumanError(Loc.T("SelectOndaFirst"));
@@ -432,24 +541,14 @@ internal sealed partial class MixerApi : IDisposable
             {
                 try
                 {
-                    if (_attestation.IsAvailable)
-                    {
-                        var (supported, attestation) = await RequestAttestationChallengeAsync(token).ConfigureAwait(false);
-                        if (supported)
-                        {
-                            var (status, bytes) = await SendAttestedPostAsync(
-                                "/auth/google", new { credential, attestation }, null, null, attachDpop: true, token).ConfigureAwait(false);
-                            if ((int)status is < 200 or > 299)
-                                throw new HttpRequestException(null, null, status);
-                            var doc = bytes.Length == 0 ? default : JsonSerializer.Deserialize<JsonElement>(bytes, Workspace.Json);
-                            _useDpop = true;
-                            return AcceptLogin(doc);
-                        }
-                    }
-                    _useDpop = false;
-                    return AcceptLogin(await Call("/auth/google",token,HttpMethod.Post,new{credential}));
+                    return await PostGoogleLoginAsync(
+                        "/auth/google",
+                        attestation => new { credential, attestation },
+                        new { credential },
+                        token).ConfigureAwait(false);
                 }
                 catch(ClientVersionRevokedException) { throw; }
+                catch(HumanError) { throw; }
                 catch(HttpRequestException ex) when(ex.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
                 {throw new HumanError(Loc.T("GoogleConfirmationRejected"));}
                 catch(HttpRequestException ex) when(ex.StatusCode is HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout)
@@ -467,24 +566,11 @@ internal sealed partial class MixerApi : IDisposable
            gateway.Yes("sitePlayback") && gateway.Yes("playbackEnabled"))
             throw new SiteLoginOffered();
         var flow=await BrowserLogin.Gateway(Origin,ct,open);
-        if (_attestation.IsAvailable)
-        {
-            var (supported, attestation) = await RequestAttestationChallengeAsync(ct).ConfigureAwait(false);
-            if (supported)
-            {
-                var (status, bytes) = await SendAttestedPostAsync(
-                    "/launcher/token",
-                    new { code = flow.Code, redirect_uri = flow.Redirect, code_verifier = flow.Verifier, attestation },
-                    null, null, attachDpop: true, ct).ConfigureAwait(false);
-                if ((int)status is < 200 or > 299)
-                    throw new HttpRequestException(null, null, status);
-                var doc = bytes.Length == 0 ? default : JsonSerializer.Deserialize<JsonElement>(bytes, Workspace.Json);
-                _useDpop = true;
-                return AcceptLogin(doc);
-            }
-        }
-        _useDpop = false;
-        return AcceptLogin(await Call("/launcher/token",ct,HttpMethod.Post,new{code=flow.Code,redirect_uri=flow.Redirect,code_verifier=flow.Verifier}));
+        return await PostGoogleLoginAsync(
+            "/launcher/token",
+            attestation => new { code = flow.Code, redirect_uri = flow.Redirect, code_verifier = flow.Verifier, attestation },
+            new { code = flow.Code, redirect_uri = flow.Redirect, code_verifier = flow.Verifier },
+            ct).ConfigureAwait(false);
     }
     private UserSession AcceptLogin(JsonElement result)
     {
@@ -619,6 +705,8 @@ internal sealed partial class MixerApi : IDisposable
         SearchEnabled=!UsesV2||searchEnabled;
         LibraryOnly=UsesV2&&!playbackRequested;
         WriteEnabled=!UsesV2||writeEnabled;
+        LastTidalFolders=null;
+        TidalFoldersSupported=false;
         ConsumeExpiration();User=new(libraryKey,string.IsNullOrWhiteSpace(name)?"TIDAL":name,"");
     }
     public async Task Logout(CancellationToken ct)
@@ -637,6 +725,7 @@ internal sealed partial class MixerApi : IDisposable
         finally
         {
             ClearWarmedTrack(); User=null; _personalGrant=default; _communityGrant=default;
+            LastTidalFolders=null; TidalFoldersSupported=false;
             if(!Personal)
             {
                 Volatile.Write(ref _bearer, null);
@@ -952,24 +1041,111 @@ internal sealed partial class MixerApi : IDisposable
         return new(items,next,more && next>offset && next<=MaxSearchOffset,Math.Max(next,total));
     }
 
-    public async Task<List<Mix>> Library(CancellationToken ct, bool forceRefresh = false)
+    public IReadOnlyList<RemotePlaylistFolder>? LastTidalFolders { get; private set; }
+    public bool TidalFoldersSupported { get; private set; }
+
+    public async Task<List<Mix>> Library(CancellationToken ct, bool forceRefresh = false) =>
+        (await LibraryWithFoldersAsync(ct, forceRefresh).ConfigureAwait(false)).Lists;
+
+    public async Task<(List<Mix> Lists, IReadOnlyList<RemotePlaylistFolder>? Folders)> LibraryWithFoldersAsync(CancellationToken ct, bool forceRefresh = false)
     {
-        if(!SignedIn) return [];
+        if(!SignedIn) return ([], null);
         if (!Personal)
         {
             var r=await Call("/radio/playlists",ct).ConfigureAwait(false);
-            return r.Get("data").Items().Select(x=>Mix.Parse(x)).Where(x=>Format.MixerId(x.Id)).ToList();
+            return (r.Get("data").Items().Select(x=>Mix.Parse(x)).Where(x=>Format.MixerId(x.Id)).ToList(), null);
         }
         var lists = new List<Mix>();
+        IReadOnlyList<RemotePlaylistFolder>? parsedFolders = null;
         for(int offset=0;offset<10000;)
         {
             string refreshParam = forceRefresh && offset == 0 ? "&refresh=1" : "";
             var raw=await Call($"/personal/playlists?offset={offset}&limit=50{refreshParam}",ct).ConfigureAwait(false);
+            if (offset == 0)
+            {
+                var foldersEl = raw.Get("folders");
+                if (foldersEl.ValueKind == JsonValueKind.Array)
+                {
+                    var folderList = new List<RemotePlaylistFolder>();
+                    foreach (var item in foldersEl.Items())
+                    {
+                        string id = Format.SafeTitle(item.Str("id"), 96);
+                        string name = Format.SafeTitle(item.Str("name"), PlaylistFolder.MaxNameLength);
+                        if (id.Length == 0 || name.Length == 0) continue;
+                        var plIds = item.Get("playlistIds").Items()
+                            .Select(e => e.ValueKind == JsonValueKind.String ? e.GetString() ?? "" : "")
+                            .Where(pid => Guid.TryParseExact(pid, "D", out var g) && g != Guid.Empty)
+                            .Distinct(StringComparer.OrdinalIgnoreCase)
+                            .ToArray();
+                        folderList.Add(new RemotePlaylistFolder(id, name, plIds));
+                    }
+                    parsedFolders = folderList;
+                    TidalFoldersSupported = true;
+                }
+            }
             var items=raw.Get("items").Items().Select(x=>Mix.Parse(x,ListKind.Personal)).Where(x=>!string.IsNullOrEmpty(x.Id)).ToList();
             lists.AddRange(items.Where(item=>lists.All(x=>x.Id!=item.Id)));
             if(!AdvancePage(raw,50,ref offset,raw.Num("totalNumberOfItems"))) break;
         }
-        return lists;
+        if (parsedFolders != null) LastTidalFolders = parsedFolders;
+        return (lists, parsedFolders);
+    }
+
+    public async Task<IReadOnlyList<RemotePlaylistFolder>?> ReadTidalFoldersAsync(CancellationToken ct, bool forceRefresh = false)
+    {
+        if (!SignedIn || !Personal || UsesV2) return null;
+        try
+        {
+            string path = forceRefresh ? "/personal/folders?refresh=1" : "/personal/folders";
+            var raw = await Call(path, ct).ConfigureAwait(false);
+            if (!raw.Yes("supported")) return null;
+            var itemsEl = raw.Get("items");
+            if (itemsEl.ValueKind != JsonValueKind.Array) return null;
+            var folderList = new List<RemotePlaylistFolder>();
+            foreach (var item in itemsEl.Items())
+            {
+                string id = Format.SafeTitle(item.Str("id"), 96);
+                string name = Format.SafeTitle(item.Str("name"), PlaylistFolder.MaxNameLength);
+                if (id.Length == 0 || name.Length == 0) continue;
+                var plIds = item.Get("playlistIds").Items()
+                    .Select(e => e.ValueKind == JsonValueKind.String ? e.GetString() ?? "" : "")
+                    .Where(pid => Guid.TryParseExact(pid, "D", out var g) && g != Guid.Empty)
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToArray();
+                folderList.Add(new RemotePlaylistFolder(id, name, plIds));
+            }
+            TidalFoldersSupported = true;
+            LastTidalFolders = folderList;
+            return folderList;
+        }
+        catch (HttpRequestException) { return null; }
+    }
+
+    public async Task<string?> CreateTidalFolderAsync(string name, CancellationToken ct)
+    {
+        if (!SignedIn || !Personal || UsesV2) return null;
+        var res = await Call("/personal/folders", ct, HttpMethod.Post, new { name }).ConfigureAwait(false);
+        string id = Format.SafeTitle(res.Str("id"), 96);
+        return id.Length > 0 ? id : null;
+    }
+
+    public async Task RenameTidalFolderAsync(string folderId, string name, CancellationToken ct)
+    {
+        if (!SignedIn || !Personal || UsesV2 || string.IsNullOrWhiteSpace(folderId)) return;
+        await Call("/personal/folders/" + Q(folderId), ct, HttpMethod.Patch, new { name }).ConfigureAwait(false);
+    }
+
+    public async Task MoveTidalFolderItemsAsync(string? targetFolderId, IReadOnlyList<string> playlistIds, CancellationToken ct)
+    {
+        if (!SignedIn || !Personal || UsesV2 || playlistIds.Count == 0) return;
+        await Call("/personal/folders/move", ct, HttpMethod.Post,
+            new { folderId = targetFolderId ?? "root", playlistIds = playlistIds.ToArray() }).ConfigureAwait(false);
+    }
+
+    public async Task DeleteTidalFolderAsync(string folderId, CancellationToken ct)
+    {
+        if (!SignedIn || !Personal || UsesV2 || string.IsNullOrWhiteSpace(folderId)) return;
+        await Call("/personal/folders/" + Q(folderId), ct, HttpMethod.Delete).ConfigureAwait(false);
     }
     public async Task<Mix> MixerList(string id,CancellationToken ct)
     {

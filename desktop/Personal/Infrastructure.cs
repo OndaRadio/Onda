@@ -21,6 +21,7 @@ internal sealed record ClientSettings(string PublicId, string Scopes, string[] M
     internal bool PublicRegistrationOnly { get; init; }
     internal bool RequestDeviceLogin { get; init; }
     internal const string TidalApi = "https://api.tidal.com/v1/";
+    internal const string TidalApiV2 = "https://api.tidal.com/v2/";
     internal const string TidalOpenApi = "https://openapi.tidal.com/v2/";
     internal const string TidalAuth = "https://auth.tidal.com/v1/oauth2/";
     internal bool InvalidPublicFile { get; init; }

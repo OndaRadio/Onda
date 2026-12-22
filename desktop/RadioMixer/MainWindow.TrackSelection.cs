@@ -240,8 +240,8 @@ public partial class MainWindow
         {
             var bounds=GestureBounds(entry.Root);
             if(!bounds.Contains(point))continue;
-            if(entry.Playlist.Kind is ListKind.Favorites or ListKind.SpotifyFavorites)break;
-            var target=CurrentSidebarMix(entry.Playlist);
+            if(entry.Playlist is not {} playlist || playlist.Kind is ListKind.Favorites or ListKind.SpotifyFavorites)break;
+            var target=CurrentSidebarMix(playlist);
             if(target==null || !CanDropTracks(target))break;
             bounds.Intersect(viewport);
             return (target,bounds,false);
@@ -312,8 +312,13 @@ public partial class MainWindow
         Canvas.SetTop(DragCount,Math.Clamp(y,0,Math.Max(0,InputHints.ActualHeight-DragCount.DesiredSize.Height)));
         Surface.ForceCursor=true;
         Surface.Cursor=valid?Cursors.Arrow:overRail?Cursors.No:Cursors.Hand;
-        DropOutline.Visibility=valid?Visibility.Visible:Visibility.Collapsed;
-        if(!valid)return;
+        if(valid)ShowDropOutline(bounds);
+        else DropOutline.Visibility=Visibility.Collapsed;
+    }
+
+    private void ShowDropOutline(Rect bounds)
+    {
+        DropOutline.Visibility=Visibility.Visible;
         Canvas.SetLeft(DropOutline,bounds.Left+1);
         Canvas.SetTop(DropOutline,bounds.Top+1);
         DropOutline.Width=Math.Max(0,bounds.Width-2);

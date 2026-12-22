@@ -33,9 +33,12 @@ public partial class MainWindow
     private bool _tidalLoading;
     private bool _tidalHydrating;
     private bool _tidalSyncBusy;
+    private bool _tidalFolderSyncBusy;
     private int _tidalRevision;
     private int _tidalRoundRobinIndex;
     private DateTimeOffset _lastTidalSyncUtc=DateTimeOffset.MinValue;
+    private DateTimeOffset _lastTidalFolderSyncUtc=DateTimeOffset.MinValue;
+    private DateTimeOffset _lastTidalDeepSyncUtc=DateTimeOffset.MinValue;
     private DateTimeOffset _lastTidalFullFavoritesSyncUtc=DateTimeOffset.MinValue;
     private static readonly TimeSpan TidalFullFavoritesReconcileInterval=TimeSpan.FromMinutes(5);
     private CancellationTokenSource? _tidalBgTask;
@@ -158,8 +161,12 @@ public partial class MainWindow
         _tidalLoading=false;
         _tidalHydrating=false;
         _tidalSyncBusy=false;
+        _tidalFolderSyncBusy=false;
         _lastTidalSyncUtc=DateTimeOffset.MinValue;
+        _lastTidalFolderSyncUtc=DateTimeOffset.MinValue;
+        _lastTidalDeepSyncUtc=DateTimeOffset.MinValue;
         _lastTidalFullFavoritesSyncUtc=DateTimeOffset.MinValue;
+        ResetRemoteFolderSyncGuards("tidal");
         lock(_tidalPersistGate)
         {
             _tidalCacheGeneration++;
@@ -653,7 +660,8 @@ public partial class MainWindow
                     ? existing.Total
                     : (fresh.Total>0 ? fresh.Total : Math.Max(existing.Total,existing.Tracks.Count));
                 string revision=tracksNeedHydration && existing.Revision.Length>0 ? existing.Revision : fresh.Revision;
-                merged.Add(fresh with { Cover=cover, Covers=covers, Total=total, Tracks=existing.Tracks, Revision=revision });
+                long durationSec=fresh.DurationSeconds>0 ? fresh.DurationSeconds : existing.DurationSeconds;
+                merged.Add(fresh with { Cover=cover, Covers=covers, Total=total, Tracks=existing.Tracks, Revision=revision, DurationSeconds=durationSec });
             }
             else
             {
@@ -779,7 +787,10 @@ public partial class MainWindow
         string revision=complete && _tidalLatestRevisions.TryGetValue(hydrated.Id,out var latestRev) && latestRev.Length>0
             ? latestRev
             : hydrated.Revision;
-        var updated=hydrated with { Cover=cover, Covers=covers, Total=total, Revision=revision };
+        long computedDuration=complete
+            ? hydrated.Tracks.Where(IsTrackAvailable).Sum(t=>Math.Max(0L,t.Seconds))
+            : (hydrated.DurationSeconds>0 ? hydrated.DurationSeconds : (prev?.DurationSeconds ?? 0));
+        var updated=hydrated with { Cover=cover, Covers=covers, Total=total, Revision=revision, DurationSeconds=computedDuration };
 
         bool uiChanged=false;
         bool cacheChanged=false;
@@ -811,6 +822,8 @@ public partial class MainWindow
 
         if(uiChanged && _page==Page.Library && !SearchBox.IsKeyboardFocused)
             LibraryPage();
+        else if(uiChanged && GameIntegrationEnabled && _page==Page.Stations)
+            StationsPage();
         if(updateOpenView && uiChanged && _page==Page.Playlist && _activeList is { Kind: ListKind.Personal } open
             && string.Equals(open.Id,updated.Id,StringComparison.OrdinalIgnoreCase) && _readingPlaylist==null)
         {
@@ -825,6 +838,8 @@ public partial class MainWindow
             RefreshPlayingPlaylist(CurrentTidalFavoritesMix());
         if(_page==Page.Library && !SearchBox.IsKeyboardFocused)
             LibraryPage();
+        else if(GameIntegrationEnabled && _page==Page.Stations)
+            StationsPage();
         else if(_page==Page.Playlist && _activeList is { Kind: ListKind.Favorites } && _readingPlaylist==null)
         {
             _activeList=CurrentTidalFavoritesMix();
@@ -852,12 +867,16 @@ public partial class MainWindow
             // Step 1: Load TIDAL playlists (bypassing the account cache on refresh).
             try
             {
-                var lists=await tidal.Library(Life,forceRefresh);
+                long folderVer=CurrentRemoteFolderMutationVersion("tidal");
+                var (lists,remoteFolders)=await tidal.LibraryWithFoldersAsync(Life,forceRefresh);
                 if(_shutting || rev!=_tidalRevision || refreshSeq!=_tidalRefreshSeq || !ReferenceEquals(tidal,_tidal))return;
                 var (merged,_,_)=MergeTidalMixList(lists);
                 _tidalLibrary=merged;
                 FlushTidalPendingMirrorRenames();
-                _lastTidalSyncUtc=DateTimeOffset.UtcNow;
+                ApplyRemotePlaylistFoldersWithFence("tidal",remoteFolders,folderVer);
+                var nowUtc=DateTimeOffset.UtcNow;
+                _lastTidalSyncUtc=nowUtc;
+                _lastTidalFolderSyncUtc=nowUtc;
                 SaveTidalCacheSoon();
                 if(_page==Page.Library && !SearchBox.IsKeyboardFocused)LibraryPage();
                 else if(GameIntegrationEnabled && _page==Page.Stations)StationsPage();
@@ -984,6 +1003,8 @@ public partial class MainWindow
         {
             var pass1Completed=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
+            using var hydrateGate=new SemaphoreSlim(2,2);
+
             // Pass 1: Fast pass — hydrate covers, true track counts, and full tracks for playlists missing metadata/covers FIRST.
             var pass1=_tidalLibrary
                 .Where(m=>m.Total==0 || (m.Cover.Length==0 && (m.Covers==null || m.Covers.Length<4)) || (m.Total<=100 && m.Tracks.Count==0))
@@ -991,14 +1012,22 @@ public partial class MainWindow
                 .ThenBy(m=>m.Total==0 ? 0 : m.Total)
                 .ToList();
 
-            foreach(var mix in pass1)
+            var pass1Tasks=pass1.Select(async mix=>
             {
-                if(ct.IsCancellationRequested || _shutting || rev!=_tidalRevision || !ReferenceEquals(tidal,_tidal))return;
-                if(!forceRefresh && _tidalHydratedIds.Contains(mix.Id))continue;
-                if(await HydrateSinglePlaylistWindowAsync(tidal,rev,mix,100,forceRefresh,ct))
-                    pass1Completed.Add(mix.Id);
-                await Task.Delay(120,ct);
-            }
+                bool entered=false;
+                try
+                {
+                    await hydrateGate.WaitAsync(ct);
+                    entered=true;
+                    if(ct.IsCancellationRequested || _shutting || rev!=_tidalRevision || !ReferenceEquals(tidal,_tidal))return;
+                    if(!forceRefresh && _tidalHydratedIds.Contains(mix.Id))return;
+                    if(await HydrateSinglePlaylistWindowAsync(tidal,rev,mix,100,forceRefresh,ct))
+                        pass1Completed.Add(mix.Id);
+                    await Task.Delay(30,ct);
+                }
+                finally{if(entered)hydrateGate.Release();}
+            }).ToList();
+            await Task.WhenAll(pass1Tasks);
 
             // Pass 2: Load all favorite tracks and IDs without requiring a click.
             if(!ct.IsCancellationRequested && !favCompleteFromPreview && (forceRefresh || !_tidalFavoritesHydrated))
@@ -1012,13 +1041,21 @@ public partial class MainWindow
                 .Where(m=>!pass1Completed.Contains(m.Id) && (forceRefresh || !_tidalHydratedIds.Contains(m.Id)))
                 .OrderBy(m=>GameIntegrationEnabled && FindAllMirroredMixerPlaylistIds(m.Id).Any(OnWheel) ? 0 : 1)
                 .ToList();
-            foreach(var mix in remaining)
+            var pass3Tasks=remaining.Select(async mix=>
             {
-                if(ct.IsCancellationRequested || _shutting || rev!=_tidalRevision || !ReferenceEquals(tidal,_tidal))return;
-                await Task.Delay(180,ct);
-                if(!await HydrateSinglePlaylistFullAsync(tidal,rev,mix,forceRefresh,ct))
-                    hadErrors=true;
-            }
+                bool entered=false;
+                try
+                {
+                    await hydrateGate.WaitAsync(ct);
+                    entered=true;
+                    if(ct.IsCancellationRequested || _shutting || rev!=_tidalRevision || !ReferenceEquals(tidal,_tidal))return;
+                    if(!await HydrateSinglePlaylistFullAsync(tidal,rev,mix,forceRefresh,ct))
+                        hadErrors=true;
+                    await Task.Delay(30,ct);
+                }
+                finally{if(entered)hydrateGate.Release();}
+            }).ToList();
+            await Task.WhenAll(pass3Tasks);
 
             if(!ct.IsCancellationRequested && !_shutting && rev==_tidalRevision && ReferenceEquals(tidal,_tidal))
             {
@@ -1181,28 +1218,83 @@ public partial class MainWindow
         }
     }
 
+    // Ultra-lightweight folder-only live sync (~100ms, zero playlist list refetch):
+    // detects folders created/renamed/edited on TIDAL Desktop within ~2-3s side-by-side
+    // and <0.6s when returning focus to ONDA.
+    private async Task SyncTidalFoldersFastAsync(bool triggeredByActivation)
+    {
+        if(!TidalLinked || _shutting || _tidalConnecting || _tidalLoading || _tidalSyncBusy || _tidalFolderSyncBusy)return;
+        if(_tidal is not { SignedIn: true, Personal: true, UsesV2: false } tidal)return;
+        if(IsRemoteFolderSyncGuarded("tidal"))
+        {
+            ScheduleDeferredRemoteFolderResync("tidal");
+            return;
+        }
+
+        var now=DateTimeOffset.UtcNow;
+        bool visible=WindowState!=WindowState.Minimized;
+        double minInterval=tidal.TidalFoldersSupported
+            ? (triggeredByActivation ? 0.5 : (visible ? 2.5 : 20.0))
+            : 15.0;
+        if((now-_lastTidalFolderSyncUtc).TotalSeconds<minInterval)return;
+
+        int rev=_tidalRevision;
+        _tidalFolderSyncBusy=true;
+        _lastTidalFolderSyncUtc=now;
+        try
+        {
+            long folderVer=CurrentRemoteFolderMutationVersion("tidal");
+            var folders=await tidal.ReadTidalFoldersAsync(Life,forceRefresh:true);
+            if(_shutting || rev!=_tidalRevision || !ReferenceEquals(tidal,_tidal) || folders==null)return;
+            bool changed=ApplyRemotePlaylistFoldersWithFence("tidal",folders,folderVer);
+            if(changed && _page==Page.Library && !SearchBox.IsKeyboardFocused)LibraryPage();
+            if(HasUnknownRemoteFolderPlaylists("tidal",folders))
+                Run(()=>SyncTidalExternalChangesAsync(false,ignoreCooldown:true),true);
+        }
+        catch(OperationCanceledException){}
+        catch(Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine("ONDA TIDAL fast folder sync: "+ex.GetType().Name);
+        }
+        finally
+        {
+            if(rev==_tidalRevision && ReferenceEquals(tidal,_tidal))
+                _tidalFolderSyncBusy=false;
+        }
+    }
+
     // Automatic live sync: detects playlists or likes added/edited directly on TIDAL app/web
     // whenever the user returns to ONDA or on a gentle periodic interval.
     private async Task SyncTidalExternalChangesAsync(bool triggeredByActivation,bool ignoreCooldown=false)
     {
         if(!TidalLinked || _shutting || _tidalConnecting || _tidalLoading || _tidalSyncBusy)return;
         if(_tidal is not { SignedIn: true } tidal)return;
-        double elapsed=(DateTimeOffset.UtcNow-_lastTidalSyncUtc).TotalSeconds;
-        double minInterval=triggeredByActivation ? 5.0 : (IsActive ? 25.0 : 55.0);
+        var now=DateTimeOffset.UtcNow;
+        bool visible=WindowState!=WindowState.Minimized;
+        double elapsed=(now-_lastTidalSyncUtc).TotalSeconds;
+        double minInterval=triggeredByActivation ? 0.8 : (visible ? 8.0 : 25.0);
         if(!ignoreCooldown && elapsed<minInterval)return;
+
+        double deepElapsed=(now-_lastTidalDeepSyncUtc).TotalSeconds;
+        double deepInterval=triggeredByActivation ? 5.0 : (visible ? 25.0 : 55.0);
+        bool runDeepProbe=ignoreCooldown || deepElapsed>=deepInterval;
 
         int rev=_tidalRevision;
         _tidalSyncBusy=true;
-        _lastTidalSyncUtc=DateTimeOffset.UtcNow;
+        _lastTidalSyncUtc=now;
+        _lastTidalFolderSyncUtc=now;
+        if(runDeepProbe)_lastTidalDeepSyncUtc=now;
         try
         {
             // 1) Check fresh playlist list directly from TIDAL (bypasses helper cache).
-            var freshLists=await tidal.Library(Life,forceRefresh:true);
+            long folderVer=CurrentRemoteFolderMutationVersion("tidal");
+            var (freshLists,remoteFolders)=await tidal.LibraryWithFoldersAsync(Life,forceRefresh:true);
             if(_shutting || rev!=_tidalRevision || !ReferenceEquals(tidal,_tidal))return;
             var (merged,priorityIds,structuralChanged)=MergeTidalMixList(freshLists);
             _tidalLibrary=merged;
             FlushTidalPendingMirrorRenames();
-            if(structuralChanged)
+            bool foldersChanged=ApplyRemotePlaylistFoldersWithFence("tidal",remoteFolders,folderVer);
+            if(structuralChanged || foldersChanged)
             {
                 SaveTidalCacheSoon();
                 if(_page==Page.Library && !SearchBox.IsKeyboardFocused)LibraryPage();
@@ -1233,7 +1325,7 @@ public partial class MainWindow
             }
 
             // 2) Check the first favorites page for changes in the TIDAL app.
-            if(!_tidalFavoritesRefreshing && _tidalFavoriteWriteCount==0)
+            if(runDeepProbe && !_tidalFavoritesRefreshing && _tidalFavoriteWriteCount==0)
             {
                 int favVer=_tidalFavoriteMutationVersion;
                 var favProbe=new Mix("favorites",Mix.FavoritesMirrorTitle,"",0,[],ListKind.Favorites);
@@ -1297,7 +1389,8 @@ public partial class MainWindow
 
             // 3) Probe either the currently open TIDAL playlist OR 1 round-robin playlist (1 page = 20 tracks to keep API light).
             Mix? probeTarget=null;
-            if(_page==Page.Playlist && _activeList is { Kind: ListKind.Personal } openMix && _readingPlaylist==null)
+            if(!runDeepProbe)probeTarget=null;
+            else if(_page==Page.Playlist && _activeList is { Kind: ListKind.Personal } openMix && _readingPlaylist==null)
                 probeTarget=_tidalLibrary.FirstOrDefault(m=>string.Equals(m.Id,openMix.Id,StringComparison.OrdinalIgnoreCase));
             else if(!_tidalHydrating && _tidalLibrary.Count>0 && priorityIds.Count==0)
             {

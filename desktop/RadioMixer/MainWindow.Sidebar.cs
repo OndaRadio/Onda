@@ -10,8 +10,10 @@ public partial class MainWindow
 {
     private const int RailRowHeight=50;
     private readonly Brush _railInactive=ColorOf("#999999");
-    private readonly Dictionary<(ListKind,string),SidebarEntry> _railEntries=[];
+    private readonly Dictionary<(ListKind?,string),SidebarEntry> _railEntries=[];
+    // Keep folder headers out of the flat library used by search and radio.
     private List<Mix> _railItems=[];
+    private List<SidebarRow> _railRows=[];
     private (int Start,int End) _railRange;
     private (int Profile,int Tidal,int Spotify,string Language,bool Compact)? _railStyle;
     private bool _railPending;
@@ -77,10 +79,11 @@ public partial class MainWindow
                 if(icon.Child is TextBlock glyph)glyph.FontSize=17;
             }
             string query=_railCollapsed?"":_railQuery.Trim();
-            var items=FilteredSidebarPlaylists(query).ToList();
-            if(_sidebarDrag!=null && !_railItems.Select(m=>(m.Kind,m.Id)).SequenceEqual(items.Select(m=>(m.Kind,m.Id))))
+            _railItems=FilteredSidebarPlaylists(query).ToList();
+            var rows=BuildSidebarRows(_railItems,query.Length>0);
+            if(_sidebarDrag!=null && !_railRows.Select(r=>(r.Key,r.Folder?.Id)).SequenceEqual(rows.Select(r=>(r.Key,r.Folder?.Id))))
                 EndSidebarDrag();
-            _railItems=items;
+            _railRows=rows;
             UpdateSidebarRows();
             // Reveal a newly opened list once. Playback ticks and background
             // updates must not pull the user back while browsing the sidebar.
@@ -88,7 +91,7 @@ public partial class MainWindow
                 ? (active.Kind,active.Id) : null;
             if(selection!=_railSelection && selection is {} target)
             {
-                int index=_railItems.FindIndex(m=>(m.Kind,m.Id)==target);
+                int index=_railRows.FindIndex(row=>row.Key==target);
                 if(index>=0)RevealSidebarRow(index);
             }
             _railSelection=selection;
@@ -120,6 +123,11 @@ public partial class MainWindow
                 if(favorites>0)yield return new Mix(SpotifyFavoritesId,Loc.T("SpotifyFavorites"),"",favorites,[],ListKind.SpotifyFavorites);
                 foreach(var mix in _spotifyLibrary)
                     if(mix.Kind==ListKind.SpotifyPlaylist && mix.Id!=SpotifyFavoritesId)yield return mix;
+            }
+            if(_api.SignedIn && Store.Prefs.AppleMusicSources.Count>0)
+            {
+                foreach(var mix in _library)
+                    if(mix.Kind==ListKind.Mixer && AppleMusicSourceOf(mix.Id)!=null)yield return mix;
             }
             yield break;
         }
@@ -154,6 +162,8 @@ public partial class MainWindow
         // Resolve its owner and identity again, never by its display name.
         if(_shutting || _railStyle is not {} owner || owner.Profile!=_profileRevision ||
             owner.Tidal!=_tidalRevision || owner.Spotify!=_spotifyRevision)return null;
+        if(mix.Kind==ListKind.Mixer && AppleMusicSourceOf(mix.Id)!=null)
+            return _library.FirstOrDefault(m=>SamePlaylist(m,mix));
         if(mix.Kind is ListKind.SpotifyFavorites or ListKind.SpotifyPlaylist)
             return SpotifyLinked ? LibraryVersion(mix) : null;
         if(TidalLinked)
@@ -166,7 +176,7 @@ public partial class MainWindow
     {
         var tools=V();
         var heading=GridOf("* auto auto").Spaced(0,_railCollapsed?18:25,0,5).Put(tools);
-        var add=_railAdd=IconButton("plus",Loc.T("NewPlaylist"),null,17,30,"Muted");
+        var add=_railAdd=IconButton("plus",Loc.T("NewPlaylistOrFolder"),null,17,30,"Muted");
         AutomationProperties.SetAutomationId(add,"SidebarNewPlaylist");
         add.Click+=(_,_)=>SidebarCreate(add);
         add.Put(heading,_railCollapsed?0:2);
@@ -201,7 +211,8 @@ public partial class MainWindow
             {
                 if(e.Key is not (Key.Enter or Key.Down))return;
                 e.Handled=true;
-                if(e.Key==Key.Down)
+                string query=input.Text.Trim();
+                if(e.Key==Key.Down || query.Length==0 && Store.Prefs.PlaylistFolders.Count>0)
                 {
                     SetKeyboardCues(true);
                     if(_railPending)Dispatcher.InvokeAsync(()=>
@@ -211,7 +222,6 @@ public partial class MainWindow
                     else FocusSidebarRow(0);
                     return;
                 }
-                string query=input.Text.Trim();
                 var match=_railPending ? FilteredSidebarPlaylists(query).FirstOrDefault()
                     : _railItems.FirstOrDefault();
                 if(match!=null && CurrentSidebarMix(match) is {} mix)OpenList(mix);
@@ -255,6 +265,8 @@ public partial class MainWindow
             items.Add(("plus",Loc.T("NewOnRadioMixer"),()=>NewPlaylist(null,false)));
             items.Add(("import",Loc.T("ImportPlaylist"),ImportDialog));
         }
+        if(PlaylistFolderOwner() is {} owner)
+            items.Add(("folder-plus",Loc.T("NewPlaylistFolder"),()=>NewPlaylistFolder(owner)));
         if(items.Count==0)Account();
         else if(items.Count==1)items[0].Item3();
         else Menu(anchor,items.ToArray());
@@ -271,7 +283,7 @@ public partial class MainWindow
         if(e.VerticalChange!=0 || e.ViewportHeightChange!=0)UpdateSidebarRows(false);
         if(e.ViewportHeightChange>0 && e.ViewportHeightChange==e.ViewportHeight && _railSelection is {} target)
         {
-            int index=_railItems.FindIndex(m=>(m.Kind,m.Id)==target);
+            int index=_railRows.FindIndex(row=>row.Key==target);
             if(index>=0)RevealSidebarRow(index);
         }
     }
@@ -287,9 +299,8 @@ public partial class MainWindow
 
     private void FocusSidebarRow(int index)
     {
-        if(index<0 || index>=_railItems.Count)return;
-        var target=_railItems[index];
-        var key=(target.Kind,target.Id);
+        if(index<0 || index>=_railRows.Count)return;
+        var key=_railRows[index].Key;
         RevealSidebarRow(index);
         if(_railEntries.TryGetValue(key,out var entry)){entry.Focus();return;}
         // Home/End and page jumps can land outside the realized buffer.
@@ -309,14 +320,14 @@ public partial class MainWindow
         int target=e.Key switch
         {
             Key.Home=>0,
-            Key.End=>_railItems.Count-1,
+            Key.End=>_railRows.Count-1,
             Key.Up=>index-1,
             Key.Down=>index+1,
             Key.PageUp=>Math.Max(0,index-step),
-            Key.PageDown=>Math.Min(_railItems.Count-1,index+step),
+            Key.PageDown=>Math.Min(_railRows.Count-1,index+step),
             _=>-1
         };
-        if(target<0 || target>=_railItems.Count)return;
+        if(target<0 || target>=_railRows.Count)return;
         e.Handled=true;
         SetKeyboardCues(true);
         FocusSidebarRow(target);
@@ -326,7 +337,7 @@ public partial class MainWindow
     {
         // Keep only the viewport plus a small keyboard/scroll buffer alive.
         // Leave the rest as measured space so the scrollbar never changes size.
-        int last=_railItems.Count;
+        int last=_railRows.Count;
         int visible=(int)Math.Ceiling(RailScroll.ViewportHeight/RailRowHeight);
         int offset=Math.Clamp((int)(RailScroll.VerticalOffset/RailRowHeight),0,Math.Max(0,last-visible));
         int start=Math.Max(0,offset-5);
@@ -347,9 +358,9 @@ public partial class MainWindow
                     .Spaced(2,8,7).Put(PlaylistStack);
             return;
         }
-        var keep=new HashSet<(ListKind,string)>();
-        for(int i=start;i<end;i++)keep.Add((_railItems[i].Kind,_railItems[i].Id));
-        if(_sidebarDrag is {Preview:null} pending && !keep.Contains((pending.Playlist.Kind,pending.Playlist.Id)))
+        var keep=new HashSet<(ListKind?,string)>();
+        for(int i=start;i<end;i++)keep.Add(DisplaySidebarRow(i).Key);
+        if(_sidebarDrag is {Preview:null} pending && !keep.Contains(pending.Source.Key))
             EndSidebarDrag();
         foreach(var key in _railEntries.Keys.Where(k=>!keep.Contains(k)).ToArray())
         {
@@ -358,23 +369,34 @@ public partial class MainWindow
         }
         for(int i=start;i<end;i++)
         {
-            var mix=_railItems[i];
-            var key=(mix.Kind,mix.Id);
+            var row=DisplaySidebarRow(i);
+            var key=row.Key;
             bool needsUpdate=refresh;
             if(!_railEntries.TryGetValue(key,out var entry))
             {
-                _railEntries.Add(key,entry=new SidebarEntry(this,mix));
+                // The lifted row stays alive while its slot scrolls out of
+                // the virtualized range. Reuse that same slot on the way back.
+                entry=_sidebarDrag is {Preview:not null} moving && moving.Source.Key==key
+                    ? moving.Entry : new SidebarEntry(this,row);
+                _railEntries.Add(key,entry);
+                if(_sidebarDrag is {Preview:not null,Playlist:not null} drag)
+                    entry.Shift(SidebarRowShift(drag,i),animate:false);
                 needsUpdate=true;
             }
             if(needsUpdate)
             {
                 entry.SetCompact(_railCollapsed);
-                entry.Root.Opacity=_sidebarDrag is {Preview:not null} drag && drag.Index==i ? .45 : 1;
-                bool active=_page==Page.Playlist && SamePlaylist(_activeList,mix);
-                bool source=GameIntegrationEnabled && _link.Connected
-                    ? _link.Current is { Tuned:true,ManualQueue:false } live && live.StationId==mix.Id
-                    : IsPlaybackSource(mix);
-                entry.Update(mix,PlaylistLabel(mix),DisplayTrackCount(mix),i,last,active,source?HeroStatus.Text:"",IsPlaylistPinned(mix));
+                if(row.Playlist is {} mix)
+                {
+                    bool active=_page==Page.Playlist && SamePlaylist(_activeList,mix);
+                    bool source=GameIntegrationEnabled && _link.Connected
+                        ? _link.Current is { Tuned:true,ManualQueue:false } live && live.StationId==mix.Id
+                        : IsPlaybackSource(mix);
+                    entry.Update(mix,PlaylistLabel(mix),DisplayTrackCount(mix),i,last,active,
+                        source?HeroStatus.Text:"",IsPlaylistPinned(mix),row.Folder?.Name,
+                        !_railCollapsed && !string.IsNullOrWhiteSpace(_railQuery));
+                }
+                else entry.UpdateFolder(row.Folder!,row.MemberCount,i,last);
             }
             if(rows.Count<=i-start || rows[i-start]!=entry.Root)
             {
@@ -385,9 +407,9 @@ public partial class MainWindow
         while(rows.Count>end-start)rows.RemoveAt(rows.Count-1);
     }
 
-    private sealed class SidebarEntry
+    private sealed partial class SidebarEntry
     {
-        public Mix Playlist=>_mix;
+        public Mix? Playlist=>_mix;
         public readonly Grid Root=GridOf();
         private readonly Button _open;
         private readonly Button _options;
@@ -398,7 +420,7 @@ public partial class MainWindow
         private readonly TextBlock _detail=Text("",12.25,"Muted",500);
         private readonly Button? _pin;
         private readonly TextBlock _signal=Icon("audio-lines",16,"Signal");
-        private Mix _mix;
+        private Mix? _mix;
         private int _index;
         private bool _hasState;
         private bool? _compact;
@@ -406,23 +428,27 @@ public partial class MainWindow
 
         public void Focus()=>_open.Focus();
 
-        public SidebarEntry(MainWindow window,Mix mix)
+        public SidebarEntry(MainWindow window,SidebarRow row)
         {
-            _mix=mix;
+            _mix=row.Playlist;
+            string? folderId=row.Playlist==null?row.Folder!.Id:null;
             Root.Height=RailRowHeight;
+            _rowContent.Put(Root);
             var content=GridOf("38 *");
             _cover=new ContentControl{Width=36,Height=36,VerticalAlignment=VerticalAlignment.Center,
                 HorizontalAlignment=HorizontalAlignment.Center}.Put(content);
             _open=ButtonOf(content,()=>
             {
-                if(window.CurrentSidebarMix(_mix) is {} current)window.OpenList(current);
-            }).Spaced(0,1,0,1).Put(Root);
-            AutomationProperties.SetAutomationId(_open,"SidebarPlaylist");
+                if(folderId!=null)window.TogglePlaylistFolder(folderId);
+                else if(_mix!=null && window.CurrentSidebarMix(_mix) is {} current)window.OpenList(current);
+            }).Spaced(0,1,0,1).Put(_rowContent);
+            AutomationProperties.SetAutomationId(_open,folderId!=null?"SidebarFolder":"SidebarPlaylist");
             _open.HorizontalContentAlignment=HorizontalAlignment.Stretch;
             _open.Padding=new Thickness(0);
             void ShowOptions(MenuAnchor anchor,bool includePin=true)
             {
-                if(window.CurrentSidebarMix(_mix) is {} current)window.ListMenu(anchor,current,includePin);
+                if(folderId!=null)window.PlaylistFolderMenu(anchor,folderId);
+                else if(_mix!=null && window.CurrentSidebarMix(_mix) is {} current)window.ListMenu(anchor,current,includePin);
             }
             _open.MouseRightButtonUp+=(_,e)=>{e.Handled=true;ShowOptions(AtCursor(_open));};
             _open.KeyDown+=(_,e)=>
@@ -431,19 +457,19 @@ public partial class MainWindow
                 {e.Handled=true;ShowOptions(_open);}
                 else window.SidebarRowKeyDown(e,_index);
             };
-            _pin=window.PlaylistPinButton(()=>_mix,"SidebarPlaylistPin",15,28);
-            if(_pin!=null)
-                _open.PreviewMouseLeftButtonDown+=(_,e)=>window.BeginSidebarDrag(_open,_mix,_index,e);
-            _pin?.Put(Root);
-            _badge=Card(_signal,9,"Base").SizeTo(19,19).Put(Root);
+            if(_mix!=null)_pin=window.PlaylistPinButton(()=>_mix!,"SidebarPlaylistPin",15,28);
+            if(_pin!=null || folderId!=null)
+                _open.PreviewMouseLeftButtonDown+=(_,e)=>window.BeginSidebarDrag(this,_open,_index,e);
+            _pin?.Put(_rowContent);
+            _badge=Card(_signal,9,"Base").SizeTo(19,19).Put(_rowContent);
             _badge.IsHitTestVisible=false;
             _badge.HorizontalAlignment=HorizontalAlignment.Right;
             _info=V(new SingleLineCell{Child=_title},new SingleLineCell{Child=_detail}.Spaced(0,1))
                 .Spaced(11,0,_pin==null?32:60).Put(content,1);
             _info.VerticalAlignment=VerticalAlignment.Center;
-            _options=IconButton("ellipsis",Loc.T("PlaylistOptions"),null,17,28).Spaced(0,0,3).Put(Root);
+            _options=IconButton("ellipsis",Loc.T(folderId!=null?"PlaylistFolderOptions":"PlaylistOptions"),null,17,28).Spaced(0,0,3).Put(_rowContent);
             _options.Click+=(_,_)=>ShowOptions(_options,includePin:false);
-            AutomationProperties.SetAutomationId(_options,"SidebarPlaylistOptions");
+            AutomationProperties.SetAutomationId(_options,folderId!=null?"SidebarFolderOptions":"SidebarPlaylistOptions");
             _options.IsTabStop=false;
             _options.HorizontalAlignment=HorizontalAlignment.Right;
             Root.MouseEnter+=(_,_)=>RevealActions();
@@ -475,10 +501,38 @@ public partial class MainWindow
             _=>"ONDA"
         };
 
-        public void Update(Mix mix,string title,int displayCount,int index,int total,bool active,string status,bool pinned)
+        public void UpdateFolder(PlaylistFolder folder,int count,int index,int total)
+        {
+            _index=index;
+            _title.Text=folder.Name;
+            _detail.Text=Loc.LibraryCount(count,true);
+            string action=Loc.T(folder.Collapsed?"ExpandPlaylistFolder":"CollapsePlaylistFolder");
+            _open.Tip(folder.Name+" · "+_detail.Text+"\n"+action);
+            AutomationProperties.SetPositionInSet(_open,index+1);
+            AutomationProperties.SetSizeOfSet(_open,total);
+            AutomationProperties.SetItemStatus(_open,action);
+            string icon=folder.Collapsed?"folder":"folder-open";
+            string key=icon+_compact;
+            if(_imageKey!=key)
+            {
+                _imageKey=key;
+                // Keep the disclosure arrow clickable when the options button
+                // appears on hover at the opposite end of the row.
+                string arrow=!folder.Collapsed?"chevron-down":
+                    Loc.Direction==FlowDirection.RightToLeft?"chevron-left":"chevron-right";
+                _cover.Content=_compact==true
+                    ? Card(Icon(icon,22,"Muted"),0,"#00000000").SizeTo(36,36)
+                    : H(Icon(arrow,12,"Muted").Spaced(0,0,3),Icon(icon,20,"Muted")).SizeTo(36,36);
+            }
+            RevealActions();
+        }
+
+        public void Update(Mix mix,string title,int displayCount,int index,int total,bool active,string status,
+            bool pinned,string? folder,bool filtering)
         {
             _mix=mix;
             _index=index;
+            _open.Padding=new Thickness(folder!=null && !filtering && _compact==false?15:0,0,0,0);
             string? symbol=string.IsNullOrEmpty(status)?null:
                 status==Loc.T("PlayingState") || status==Loc.T("OnAirState")?"audio-lines":
                 status==Loc.T("Paused")?"pause":status==Loc.T("LoadingState")?"loader":null;
@@ -497,8 +551,9 @@ public partial class MainWindow
             _open.Background=active?BrushFor("Input"):Brushes.Transparent;
             _title.Text=title;
             var count=Format.Count(displayCount);
-            _detail.Text=count;
-            _open.Tip(title+"\n"+SourceName(mix)+" · "+count+(pinned?" · "+Loc.T("PinnedPlaylist"):""));
+            _detail.Text=filtering && folder!=null?folder+" · "+count:count;
+            _open.Tip(title+"\n"+SourceName(mix)+" · "+count+(pinned?" · "+Loc.T("PinnedPlaylist"):"")+
+                (folder!=null?"\n"+folder:""));
             var imageKey=mix.Cover+"|"+string.Join("|",mix.Covers??[])+"|"+
                 string.Join("|",mix.Tracks.Take(24).Select(t=>t.Cover));
             if(_imageKey!=imageKey)
@@ -514,7 +569,7 @@ public partial class MainWindow
 
         private void RevealActions()
         {
-            bool hover=_compact==false && Root.IsMouseOver;
+            bool hover=_compact==false && _rowContent.Parent==Root && Root.IsMouseOver;
             _options.Visibility=hover?Visibility.Visible:Visibility.Collapsed;
             _badge.Visibility=_hasState && !hover?Visibility.Visible:Visibility.Collapsed;
         }
