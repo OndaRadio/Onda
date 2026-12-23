@@ -66,7 +66,7 @@ Open **Radio → Add station** (or click **Add to radio** on any playlist / Like
 | `Ctrl + L` | Library |
 | `Ctrl + M` | Mini player (always-on-top & shuffle) |
 | `Space` | Play / Pause |
-| `Left` / `Right` | Adjust desktop volume by 1% (hold to step) |
+| `Left` / `Right` | Adjust desktop volume in 1% steps above 1% and 0.1% fine steps below 1% (0.9% down to 0%; hold to step) |
 | `Ctrl + Left` / `Ctrl + Right` | Previous / Next track |
 | `Esc` | Back |
 

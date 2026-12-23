@@ -73,10 +73,10 @@ ACCOUNTS, LIBRARY SYNC & FEATURES
 
 KEYBOARD SHORTCUTS
 
-Ctrl + K      Search                   Ctrl + L      Library
-Ctrl + M      Mini player              Space         Play / Pause
-Left / Right  Volume -/+ 1% (hold)     Esc           Back
-Ctrl + Left / Ctrl + Right             Previous / Next track
+Ctrl + K      Search                             Ctrl + L      Library
+Ctrl + M      Mini player                        Space         Play / Pause
+Left / Right  Volume 1% steps (0.1% below 1%)    Esc           Back
+Ctrl + Left / Ctrl + Right                       Previous / Next track
 
 UPDATES, LOCAL DATA & PRIVACY
 

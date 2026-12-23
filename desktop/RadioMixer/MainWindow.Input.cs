@@ -200,6 +200,7 @@ public partial class MainWindow
     {
         var slider = (Slider)sender;
         e.Handled = true;
+        if (!_ready || _shutting || GameAudio || !slider.IsVisible || slider.ActualWidth <= 12) return;
         if (!_isolated)
         {
             slider.Focus();
@@ -211,6 +212,7 @@ public partial class MainWindow
     private void DragVolume(object sender, MouseEventArgs e)
     {
         if (_volumeDrag is not { } slider || sender != slider) return;
+        if (GameAudio || !slider.IsVisible) { EndVolume(); e.Handled = true; return; }
         if (!_isolated && e.LeftButton != MouseButtonState.Pressed) { EndVolume(); return; }
         PositionVolume(slider, Pointer(e, slider).X);
         e.Handled = true;
@@ -218,6 +220,7 @@ public partial class MainWindow
     private void ReleaseVolume(object sender, MouseButtonEventArgs e)
     {
         if (_volumeDrag is not { } slider || sender != slider) return;
+        if (GameAudio || !slider.IsVisible) { EndVolume(); e.Handled = true; return; }
         PositionVolume(slider, Pointer(e, slider).X);
         EndVolume();
         e.Handled = true;
@@ -236,45 +239,77 @@ public partial class MainWindow
     }
     private void PositionVolume(Slider slider, double x)
     {
+        if (!_ready || _shutting || GameAudio || !slider.IsVisible) return;
         // A click on the thumb itself must be as exact as a drag on the rail.
         const double inset = 6;
-        SetVolumePercent(slider, 100 * (x - inset) / Math.Max(1, slider.ActualWidth - 2 * inset));
+        double track = slider.ActualWidth - 2 * inset;
+        if (track <= 0) return;
+        SetVolumeLevel(slider, VolumeScale.FromPercent(100 * (x - inset) / track));
     }
     private void WheelVolume(object sender, MouseWheelEventArgs e)
     {
         e.Handled = true;
         var slider = (Slider)sender;
+        if (!_ready || _shutting || GameAudio || !slider.IsVisible) return;
         _wheelRemainder += e.Delta;
         int steps = _wheelRemainder / Mouse.MouseWheelDeltaForOneLine;
         _wheelRemainder %= Mouse.MouseWheelDeltaForOneLine;
-        if (steps != 0) SetVolumePercent(slider, slider.Value * 100 + steps);
+        if (steps != 0) SetVolumeLevel(slider, VolumeScale.Step(Volume.Value, steps));
     }
     private bool AdjustVolumeKey(KeyEventArgs e, ModifierKeys modifiers)
     {
-        if (modifiers != ModifierKeys.None || e.Key is not (Key.Left or Key.Right) ||
-            !_ready || _shutting || GameAudio || _dragging) return false;
         var slider = _mini ? MiniVolume : Volume;
-        if (!slider.IsVisible || !slider.IsEnabled) return false;
+        bool isOnVolumeSlider = false;
+        bool blockedParent = false;
         // Keep caret movement, seeking, drop-downs and the search tabs' own arrow keys.
         for (var node = e.OriginalSource as DependencyObject; node != null;
              node = node is ContentElement content ? ContentOperations.GetParent(content) :
                     node is Visual ? VisualTreeHelper.GetParent(node) : null)
         {
+            if (ReferenceEquals(node, Volume) || ReferenceEquals(node, MiniVolume))
+            {
+                isOnVolumeSlider = true;
+                if (!ReferenceEquals(node, slider)) blockedParent = true;
+                break;
+            }
             if (node is TextBoxBase or PasswordBox or ComboBox or MenuItem or ScrollBar ||
-                node is Slider other && other != slider ||
+                node is Slider ||
                 node is WrapPanel panel && _searchBody != null && panel.Parent == _searchBody.Parent)
-                return false;
+            {
+                blockedParent = true;
+                break;
+            }
         }
+        if (isOnVolumeSlider)
+        {
+            if (e.Key is Key.End or Key.Home or Key.PageUp or Key.PageDown)
+                return true;
+            if (modifiers == ModifierKeys.None && e.Key is Key.Up or Key.Down)
+            {
+                if (_ready && !_shutting && !GameAudio && !_dragging && !blockedParent && slider.IsVisible && slider.IsEnabled)
+                {
+                    HideVolumeHint();
+                    SetVolumeLevel(slider, VolumeScale.Step(Volume.Value, e.Key == Key.Up ? 1 : -1), false);
+                }
+                return true;
+            }
+            if (modifiers == ModifierKeys.None && e.Key is Key.Left or Key.Right &&
+                (!_ready || _shutting || GameAudio || _dragging || blockedParent || !slider.IsVisible || !slider.IsEnabled))
+                return true;
+        }
+        if (modifiers != ModifierKeys.None || e.Key is not (Key.Left or Key.Right) ||
+            !_ready || _shutting || GameAudio || _dragging) return false;
+        if (!slider.IsVisible || !slider.IsEnabled || blockedParent) return false;
         HideVolumeHint();
-        SetVolumePercent(slider, Volume.Value * 100 + (e.Key == Key.Right ? 1 : -1), false);
+        SetVolumeLevel(slider, VolumeScale.Step(Volume.Value, e.Key == Key.Right ? 1 : -1), false);
         return true;
     }
-    private void SetVolumePercent(Slider slider, double percent, bool floatingHint = true)
+    private void SetVolumeLevel(Slider slider, double level, bool floatingHint = true)
     {
-        double level = Math.Clamp(Math.Round(percent, MidpointRounding.AwayFromZero), 0, 100) / 100;
-        slider.SetCurrentValue(Slider.ValueProperty, level);
-        if (!floatingHint) return;
-        var p = slider.TranslatePoint(new Point(6 + level * (slider.ActualWidth - 12), 0), InputHints);
+        double clean = VolumeScale.Sanitize(level, .5);
+        Volume.Value = clean;
+        if (!floatingHint || slider.ActualWidth <= 12) return;
+        var p = slider.TranslatePoint(new Point(6 + clean * (slider.ActualWidth - 12), 0), InputHints);
         Canvas.SetLeft(VolumeHint, Math.Clamp(p.X - VolumeHint.Width / 2, 0, Math.Max(0, InputHints.ActualWidth - VolumeHint.Width)));
         Canvas.SetTop(VolumeHint, Math.Max(0, p.Y - VolumeHint.Height));
         VolumeHint.Visibility = Visibility.Visible;

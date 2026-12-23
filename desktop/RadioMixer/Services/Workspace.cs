@@ -419,7 +419,7 @@ internal sealed class Workspace
         Prefs.AppleMusicAccountLinks ??= [];
         Prefs.TrackCovers ??= [];
         Prefs.LastCleanupVersion = SanitizeCleanupVersion(Prefs.LastCleanupVersion);
-        Prefs.PreviewVolume = Math.Clamp(Prefs.PreviewVolume,0,1);
+        Prefs.PreviewVolume = VolumeScale.Sanitize(Prefs.PreviewVolume, .5);
         if (!Endpoints.CommunityAllowed(Prefs.Community ?? "")) Prefs.Community = Endpoints.Existing;
         // The ZIP ships a template so extracting an upgrade cannot replace an existing radio
         // configuration. The plugin and the user still see the usual RadioPlugin.json.
@@ -1222,6 +1222,7 @@ internal sealed class Workspace
         Prefs.PlaylistFolders = PlaylistFolder.Sanitize(Prefs.PlaylistFolders);
         Prefs.RemoteFolderPinMigratedOwners ??= [];
         Prefs.LastCleanupVersion = SanitizeCleanupVersion(Prefs.LastCleanupVersion);
+        Prefs.PreviewVolume = VolumeScale.Sanitize(Prefs.PreviewVolume, .5);
     }
 
     public void SavePreferences()

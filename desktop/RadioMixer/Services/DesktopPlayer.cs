@@ -101,7 +101,7 @@ internal sealed class DesktopPlayer : IDisposable
                 input=_decoder.ToSampleProvider();
             }
             else{data.Dispose();throw new HumanError(Loc.T("UnknownAudioFormat"));}
-            _volume=new VolumeSampleProvider(input) { Volume=(float)Math.Clamp(volume,0,1) };
+            _volume=new VolumeSampleProvider(input) { Volume=(float)VolumeScale.Sanitize(volume,0.5) };
             openingDevice=true;
             _samples=_volume.ToWaveProvider();
             try{_listener??=_devices.Watch(DevicesChanged);}
@@ -305,7 +305,7 @@ internal sealed class DesktopPlayer : IDisposable
         Close();
         if(error==null)Ended?.Invoke();else Failed?.Invoke(error);
     }
-    public void Volume(double value){if(_volume!=null)_volume.Volume=(float)Math.Clamp(value,0,1);}
+    public void Volume(double value){if(_volume!=null)_volume.Volume=(float)VolumeScale.Sanitize(value,0.5);}
     public void Toggle()
     {
         if(_samples==null || IsFinishing)return;

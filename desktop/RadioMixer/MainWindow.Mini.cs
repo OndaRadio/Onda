@@ -59,6 +59,7 @@ public partial class MainWindow
         if(_mini){ExpandPlayer();return;}
         if(Store.PrivateProfile && !_api.SignedIn)return;
         if(Overlay.IsVisible)return;
+        HideVolumeHint();
         Keyboard.ClearFocus();
         _fullState=WindowState;
         _fullBounds=WindowState==WindowState.Maximized?RestoreBounds:new Rect(Left,Top,ActualWidth,ActualHeight);
@@ -82,6 +83,7 @@ public partial class MainWindow
     private void ExpandPlayer()
     {
         if(!_mini)return;
+        HideVolumeHint();
         _miniPosition=new Point(Left,Top);
         _mini=false;
         Topmost=false;

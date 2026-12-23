@@ -109,7 +109,10 @@ public partial class MainWindow
             Notify(Loc.F("PlaybackErrorCode",ex.HResult));
             NowPlaying(true);
         };
-        _manualVolume=true;Volume.Value=Store.Prefs.PreviewVolume;_manualVolume=false;UpdateSound();
+        double initialVolume=VolumeScale.Sanitize(Store.Prefs.PreviewVolume,.5);
+        Store.Prefs.PreviewVolume=initialVolume;
+        _previousVolume=initialVolume>=VolumeScale.AudibleThreshold?initialVolume:.5;
+        _manualVolume=true;Volume.Value=initialVolume;_manualVolume=false;UpdateSound();
         UpdateOrder();
     }
     private void UpdateOrder()
@@ -491,7 +494,13 @@ public partial class MainWindow
                 var data=await api.OpenPlayback(track.Id,quality,hintDurationMs,token);
                 if(token.IsCancellationRequested || _link.Connected || _loadingAudio!=source || api!=_api || !DesktopPlayback)
                 {data.Dispose();return;}
-                _player.Start(data,Store.Prefs.PreviewVolume,resume?.PositionMs??0);
+                double vol=VolumeScale.Sanitize(Store.Prefs.PreviewVolume,.5);
+                Store.Prefs.PreviewVolume=vol;
+                if(!double.IsFinite(Volume.Value) || Math.Abs(Volume.Value-vol)>1e-6)
+                {
+                    _manualVolume=true;Volume.Value=vol;_manualVolume=false;UpdateSound();
+                }
+                _player.Start(data,vol,resume?.PositionMs??0);
                 _resumePoint=null;
                 Store.Remember(track);RecordShufflePlayed(track);SaveSoon();_offset=0;
                 ShowShelf();
@@ -780,9 +789,17 @@ public partial class MainWindow
             Environment.TickCount64);
     }
 
+    private void FlushPendingSave()
+    {
+        if(!_save.IsEnabled)return;
+        _save.Stop();
+        Safe(Store.SavePreferences);
+    }
+
     private void PauseDesktopForGameLaunch()
     {
         if(!GameIntegrationEnabled || _shutting || _link.Connected || !DesktopPlayback)return;
+        FlushPendingSave();
         CancelGameHandoffHydration();
         bool activeLoading=_loadingAudio!=null || _resolvingSpotifyAudio!=null;
         if(!_player.IsPlaying && !activeLoading)return;
@@ -819,6 +836,7 @@ public partial class MainWindow
 
     private void SuspendDesktopAudioForGame()
     {
+        FlushPendingSave();
         bool hadActiveDesktop=_player.IsPlaying || _loadingAudio!=null || _resolvingSpotifyAudio!=null;
         if(_pcToGameHandoff==null && hadActiveDesktop)
         {
@@ -1597,7 +1615,10 @@ public partial class MainWindow
             else ++_audioRevision;
             _liveId=0;_liveStation="";_lastFail=0;_linkMessage=null;
             Store.RefreshLast();if(_page==Page.Stations)StationsPage();
-            _manualVolume=true;Volume.Value=Store.Prefs.PreviewVolume;_manualVolume=false;
+            double restoredVolume=VolumeScale.Sanitize(Store.Prefs.PreviewVolume,.5);
+            Store.Prefs.PreviewVolume=restoredVolume;
+            _manualVolume=true;Volume.Value=restoredVolume;_manualVolume=false;
+            _player.Volume(restoredVolume);
             UpdateSound();ShowStations();UpdateOrder();
             if(!CompleteGameHandoff())NowPlaying(true);
             if(wasConnected)CheckGamePresence();
@@ -1862,10 +1883,11 @@ public partial class MainWindow
     }
     private void UpdateSound()
     {
-        var value=Volume.Value;
-        SoundButton.Content=Icon(value<=.001?"volume-x":value<.4?"volume-1":"volume-2",18,"Text");
-        MiniSound.Content=Icon(value<=.001?"volume-x":value<.4?"volume-1":"volume-2",16,"Muted");
-        Volume.ToolTip=Loc.F("VolumePercent",value);
+        var value=VolumeScale.Sanitize(Volume.Value,0);
+        SoundButton.Content=Icon(value<VolumeScale.AudibleThreshold?"volume-x":value<.4?"volume-1":"volume-2",18,"Text");
+        MiniSound.Content=Icon(value<VolumeScale.AudibleThreshold?"volume-x":value<.4?"volume-1":"volume-2",16,"Muted");
+        VolumeLevel.Text=VolumeScale.FormatPercent(value,Loc.Culture);
+        Volume.ToolTip=VolumeScale.FormatTooltip(value,Loc.T("VolumePercent"),Loc.Culture);
     }
     private void UpdateAudioControls()
     {
@@ -1882,15 +1904,32 @@ public partial class MainWindow
         if(!_ready||_manualVolume)return;
         if(GameAudio)
         {
-            _manualVolume=true;Volume.Value=Store.Prefs.PreviewVolume;_manualVolume=false;return;
+            double saved=VolumeScale.Sanitize(Store.Prefs.PreviewVolume,.5);
+            _manualVolume=true;Volume.Value=saved;_manualVolume=false;
+            UpdateSound();
+            return;
         }
+        double level=VolumeScale.Sanitize(Volume.Value,.5);
+        if(!double.IsFinite(Volume.Value) || Math.Abs(Volume.Value-level)>1e-9)
+        {
+            _manualVolume=true;Volume.Value=level;_manualVolume=false;
+        }
+        if(level>=VolumeScale.AudibleThreshold)_previousVolume=level;
         UpdateSound();
-        Store.Prefs.PreviewVolume=Volume.Value;_player.Volume(Volume.Value);SaveSoon();
+        Store.Prefs.PreviewVolume=level;_player.Volume(level);SaveSoon();
     }
     private void MuteClick(object s,RoutedEventArgs e)
     {
         if(GameAudio)return;
-        if(Volume.Value>0){_previousVolume=Volume.Value;Volume.Value=0;}else Volume.Value=_previousVolume;
+        if(Volume.Value>=VolumeScale.AudibleThreshold)
+        {
+            _previousVolume=VolumeScale.Sanitize(Volume.Value,.5);
+            Volume.Value=0;
+        }
+        else
+        {
+            Volume.Value=VolumeScale.Sanitize(_previousVolume>=VolumeScale.AudibleThreshold?_previousVolume:.5,.5);
+        }
     }
     private void InstallPortalFolder(string selectedFolder)
     {
