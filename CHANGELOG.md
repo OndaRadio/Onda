@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.0.73 — 2026-12-25
+
+### Fixed
+- **In-game character & NPC music reactions (beat-synced head-bobbing):** fixed characters and NPCs not reacting to custom radio stations, now keeping natural beat-synced head-bobbing and rhythm animations across vehicles, companions, shops, bars, and clubs (real-time DSP beat & groove tracking, balanced vehicle/on-foot/companion genre compatibility, and reliable indoor speaker audibility).
+- **Vehicle radio randomly turning off / refusing to turn back on:** fixed an in-game vehicle radio power-state conflict where the radio could switch itself off or fail to stay back on after being turned off.
+
 ## v1.0.0.72 — 2026-12-23
 
 ### Added
