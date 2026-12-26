@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.0.0.74 — 2026-12-26
+
+### Changed
+- **Mandatory release signing key rotation:** updated the official release & update signing keys. Existing `v1.0.0.73` (and earlier) installations must download and extract `ONDA-Windows-x64.zip` manually from GitHub Releases once; automatic updates resume normally from `v1.0.0.74` onward.
+
+### Added
+- **Direct GitHub Releases download button:** added a one-click **Download from GitHub** button inside the Update Required dialog and on the Settings update card whenever a manual download is needed.
+
 ## v1.0.0.73 — 2026-12-25
 
 ### Fixed

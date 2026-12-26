@@ -1144,7 +1144,8 @@
     "SyncFromAppleMusic": "Sincronizza da Apple Music",
     "OpenInAppleMusic": "Apri su Apple Music",
     "UnlinkAppleMusicSync": "Scollega sync Apple Music",
-    "ConfirmResyncAppleMusicStation": "Vuoi risincronizzare subito «{0}» da Apple Music?"
+    "ConfirmResyncAppleMusicStation": "Vuoi risincronizzare subito «{0}» da Apple Music?",
+    "DownloadFromGitHub": "Scarica da GitHub"
   },
   "en-US": {
     "ImportSkippedSongs": "Skipped tracks",
@@ -2291,7 +2292,8 @@
     "SyncFromAppleMusic": "Sync from Apple Music",
     "OpenInAppleMusic": "Open in Apple Music",
     "UnlinkAppleMusicSync": "Unlink Apple Music sync",
-    "ConfirmResyncAppleMusicStation": "Sync “{0}” from Apple Music now?"
+    "ConfirmResyncAppleMusicStation": "Sync “{0}” from Apple Music now?",
+    "DownloadFromGitHub": "Download from GitHub"
   },
   "fr-FR": {
     "ImportSkippedSongs": "Titres ignorés",
@@ -3438,7 +3440,8 @@
     "SyncFromAppleMusic": "Synchroniser depuis Apple Music",
     "OpenInAppleMusic": "Ouvrir dans Apple Music",
     "UnlinkAppleMusicSync": "Dissocier la synchro Apple Music",
-    "ConfirmResyncAppleMusicStation": "Synchroniser « {0} » depuis Apple Music maintenant ?"
+    "ConfirmResyncAppleMusicStation": "Synchroniser « {0} » depuis Apple Music maintenant ?",
+    "DownloadFromGitHub": "Télécharger sur GitHub"
   },
   "de-DE": {
     "ImportSkippedSongs": "Übersprungene Titel",
@@ -4585,7 +4588,8 @@
     "SyncFromAppleMusic": "Von Apple Music synchronisieren",
     "OpenInAppleMusic": "In Apple Music öffnen",
     "UnlinkAppleMusicSync": "Apple-Music-Sync trennen",
-    "ConfirmResyncAppleMusicStation": "„{0}“ jetzt von Apple Music synchronisieren?"
+    "ConfirmResyncAppleMusicStation": "„{0}“ jetzt von Apple Music synchronisieren?",
+    "DownloadFromGitHub": "Von GitHub herunterladen"
   },
   "es-ES": {
     "ImportSkippedSongs": "Canciones omitidas",
@@ -5732,7 +5736,8 @@
     "SyncFromAppleMusic": "Sincronizar desde Apple Music",
     "OpenInAppleMusic": "Abrir en Apple Music",
     "UnlinkAppleMusicSync": "Desvincular sync de Apple Music",
-    "ConfirmResyncAppleMusicStation": "¿Sincronizar «{0}» desde Apple Music ahora?"
+    "ConfirmResyncAppleMusicStation": "¿Sincronizar «{0}» desde Apple Music ahora?",
+    "DownloadFromGitHub": "Descargar desde GitHub"
   },
   "pt-BR": {
     "ImportSkippedSongs": "Músicas ignoradas",
@@ -6879,7 +6884,8 @@
     "SyncFromAppleMusic": "Sincronizar do Apple Music",
     "OpenInAppleMusic": "Abrir no Apple Music",
     "UnlinkAppleMusicSync": "Desvincular sync do Apple Music",
-    "ConfirmResyncAppleMusicStation": "Sincronizar “{0}” do Apple Music agora?"
+    "ConfirmResyncAppleMusicStation": "Sincronizar “{0}” do Apple Music agora?",
+    "DownloadFromGitHub": "Baixar do GitHub"
   },
   "es-AR": {
     "ImportSkippedSongs": "Canciones omitidas",
@@ -8026,7 +8032,8 @@
     "SyncFromAppleMusic": "Sincronizar desde Apple Music",
     "OpenInAppleMusic": "Abrir en Apple Music",
     "UnlinkAppleMusicSync": "Desvincular sync de Apple Music",
-    "ConfirmResyncAppleMusicStation": "¿Sincronizar «{0}» desde Apple Music ahora?"
+    "ConfirmResyncAppleMusicStation": "¿Sincronizar «{0}» desde Apple Music ahora?",
+    "DownloadFromGitHub": "Descargar desde GitHub"
   },
   "ru-RU": {
     "ImportSkippedSongs": "Пропущенные треки",
@@ -9173,7 +9180,8 @@
     "SyncFromAppleMusic": "Синхронизировать из Apple Music",
     "OpenInAppleMusic": "Открыть в Apple Music",
     "UnlinkAppleMusicSync": "Отвязать синхронизацию Apple Music",
-    "ConfirmResyncAppleMusicStation": "Синхронизировать «{0}» из Apple Music сейчас?"
+    "ConfirmResyncAppleMusicStation": "Синхронизировать «{0}» из Apple Music сейчас?",
+    "DownloadFromGitHub": "Скачать с GitHub"
   },
   "zh-CN": {
     "ImportSkippedSongs": "已跳过的歌曲",
@@ -10320,7 +10328,8 @@
     "SyncFromAppleMusic": "从 Apple Music 同步",
     "OpenInAppleMusic": "在 Apple Music 中打开",
     "UnlinkAppleMusicSync": "取消 Apple Music 同步",
-    "ConfirmResyncAppleMusicStation": "立即从 Apple Music 同步“{0}”？"
+    "ConfirmResyncAppleMusicStation": "立即从 Apple Music 同步“{0}”？",
+    "DownloadFromGitHub": "从 GitHub 下载"
   },
   "ko-KR": {
     "ImportSkippedSongs": "건너뛴 곡",
@@ -11467,7 +11476,8 @@
     "SyncFromAppleMusic": "Apple Music에서 동기화",
     "OpenInAppleMusic": "Apple Music에서 열기",
     "UnlinkAppleMusicSync": "Apple Music 동기화 해제",
-    "ConfirmResyncAppleMusicStation": "지금 Apple Music에서 “{0}”을(를) 동기화할까요?"
+    "ConfirmResyncAppleMusicStation": "지금 Apple Music에서 “{0}”을(를) 동기화할까요?",
+    "DownloadFromGitHub": "GitHub에서 다운로드"
   },
   "ja-JP": {
     "ImportSkippedSongs": "スキップした曲",
@@ -12614,7 +12624,8 @@
     "SyncFromAppleMusic": "Apple Music から同期",
     "OpenInAppleMusic": "Apple Music で開く",
     "UnlinkAppleMusicSync": "Apple Music 同期を解除",
-    "ConfirmResyncAppleMusicStation": "今すぐ Apple Music から「{0}」を同期しますか？"
+    "ConfirmResyncAppleMusicStation": "今すぐ Apple Music から「{0}」を同期しますか？",
+    "DownloadFromGitHub": "GitHub からダウンロード"
   },
   "tr-TR": {
     "ImportSkippedSongs": "Atlanan parçalar",
@@ -13761,7 +13772,8 @@
     "SyncFromAppleMusic": "Apple Music’ten eşitle",
     "OpenInAppleMusic": "Apple Music’te aç",
     "UnlinkAppleMusicSync": "Apple Music eşitlemesini kaldır",
-    "ConfirmResyncAppleMusicStation": "“{0}” şimdi Apple Music’ten eşitlensin mi?"
+    "ConfirmResyncAppleMusicStation": "“{0}” şimdi Apple Music’ten eşitlensin mi?",
+    "DownloadFromGitHub": "GitHub’dan indir"
   },
   "he-IL": {
     "ImportSkippedSongs": "שירים שדולגו",
@@ -14908,6 +14920,7 @@
     "SyncFromAppleMusic": "סנכרן מ-Apple Music",
     "OpenInAppleMusic": "פתח ב-Apple Music",
     "UnlinkAppleMusicSync": "נתק סנכרון Apple Music",
-    "ConfirmResyncAppleMusicStation": "לסנכרן את „{0}” מ-Apple Music עכשיו?"
+    "ConfirmResyncAppleMusicStation": "לסנכרן את „{0}” מ-Apple Music עכשיו?",
+    "DownloadFromGitHub": "הורדה מ-GitHub"
   }
 }

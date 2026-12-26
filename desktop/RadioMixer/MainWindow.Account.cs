@@ -111,6 +111,23 @@ public partial class MainWindow
         };
     }
 
+    private const string GitHubReleasesLatestUrl = "https://github.com/OndaRadio/Onda/releases/latest";
+
+    private void OpenGitHubReleases()
+    {
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(GitHubReleasesLatestUrl)
+            {
+                UseShellExecute = true
+            })?.Dispose();
+        }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            Notify(Loc.T("DefaultBrowserNotFound"));
+        }
+    }
+
     private void HandleClientVersionRevoked(ClientVersionRevokedException ex)
     {
         if (_shutting) return;
@@ -126,7 +143,11 @@ public partial class MainWindow
             return;
         }
         _revokedModalOpen = true;
-        var actions = new List<UIElement> { ActionButton(Loc.T("Close"), EndDialog).Spaced(0, 0, 8) };
+        var actions = new List<UIElement>
+        {
+            ActionButton(Loc.T("Close"), EndDialog).Spaced(0, 0, 8),
+            ActionButton(Loc.T("DownloadFromGitHub"), OpenGitHubReleases, "external-link").Spaced(0, 0, 8)
+        };
         if (!Store.PrivateProfile && IsUpdateConfigured)
         {
             bool ready = EffectiveUpdatePhase() is UpdatePhase.ReadyToRestart or UpdatePhase.WaitingForGame;
@@ -200,6 +221,7 @@ public partial class MainWindow
         public required Button PrimaryButton;
         public required ContentControl PrimaryButtonIcon;
         public required TextBlock PrimaryButtonText;
+        public required Button GitHubButton;
     }
     private UpdateCardRefs? _updateCard;
     private TextBlock? _accountName, _companionName;
@@ -1117,8 +1139,21 @@ public partial class MainWindow
         primaryButton.Height = 36;
         primaryButton.Padding = new Thickness(15, 0, 15, 0);
         primaryButton.HorizontalAlignment = HorizontalAlignment.Left;
-        primaryButton.Margin = new Thickness(0, 14, 0, 0);
         System.Windows.Automation.AutomationProperties.SetAutomationId(primaryButton, "UpdatePrimaryAction");
+
+        var githubButton = ActionButton(Loc.T("DownloadFromGitHub"), OpenGitHubReleases, "external-link");
+        githubButton.Height = 36;
+        githubButton.Margin = new Thickness(8, 0, 0, 0);
+        githubButton.Visibility = Visibility.Collapsed;
+        System.Windows.Automation.AutomationProperties.SetAutomationId(githubButton, "UpdateGitHubAction");
+
+        var actionsRow = new WrapPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Margin = new Thickness(0, 14, 0, 0)
+        };
+        actionsRow.Children.Add(primaryButton);
+        actionsRow.Children.Add(githubButton);
 
         var card = new Border
         {
@@ -1128,7 +1163,7 @@ public partial class MainWindow
             CornerRadius = new CornerRadius(10),
             Padding = new Thickness(16, 14, 16, 14),
             Margin = new Thickness(0, 10, 0, 6),
-            Child = V(header, headline, detail, progressHost, primaryButton)
+            Child = V(header, headline, detail, progressHost, actionsRow)
         };
         System.Windows.Automation.AutomationProperties.SetAutomationId(card, "UpdateStatusCard");
 
@@ -1145,7 +1180,8 @@ public partial class MainWindow
             ProgressBar = progressBar,
             PrimaryButton = primaryButton,
             PrimaryButtonIcon = btnIcon,
-            PrimaryButtonText = btnText
+            PrimaryButtonText = btnText,
+            GitHubButton = githubButton
         };
         return card;
     }
@@ -1205,6 +1241,10 @@ public partial class MainWindow
         bool showArrowInVersion = phase is UpdatePhase.Downloading or UpdatePhase.Verifying or UpdatePhase.ReadyToRestart or UpdatePhase.WaitingForGame or UpdatePhase.Applying
             && targetTag.Length > 0;
         ui.VersionText.Text = showArrowInVersion ? $"ONDA {currentTag} → {targetTag}" : $"ONDA {currentTag}";
+        ui.GitHubButton.Visibility = (phase == UpdatePhase.Failed &&
+            _updateSnapshot.FailureKind is UpdateFailureKind.Verification or UpdateFailureKind.IncompatibleSchema)
+            ? Visibility.Visible
+            : Visibility.Collapsed;
 
         if (!configured)
         {
