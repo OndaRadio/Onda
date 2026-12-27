@@ -41,6 +41,28 @@ internal static class Covers
     private static long _decodedBytes;
     private static readonly SemaphoreSlim _decoders=new(4,4);
     private static readonly SemaphoreSlim _network=new(Downloads,Downloads);
+    // Opaque local keys include the file's modification time. Only the current
+    // catalog can supply a path. Never put that path in an image URI or disk key.
+    private sealed class LocalCover(string path)
+    {
+        internal readonly string Path=path;
+        internal volatile bool Missing;
+    }
+    private static volatile System.Collections.Concurrent.ConcurrentDictionary<string,LocalCover> _local=new(StringComparer.Ordinal);
+    private static bool IsLocal(string? id)=>id?.StartsWith("local:",StringComparison.Ordinal)==true;
+    internal static void SetLocalTracks(IEnumerable<Track> tracks)
+    {
+        var next=new System.Collections.Concurrent.ConcurrentDictionary<string,LocalCover>(StringComparer.Ordinal);
+        AddLocalTracks(tracks,next);
+        _local=next;
+    }
+    internal static void AddLocalTracks(IEnumerable<Track> tracks)=>AddLocalTracks(tracks,_local);
+    private static void AddLocalTracks(IEnumerable<Track> tracks,System.Collections.Concurrent.ConcurrentDictionary<string,LocalCover> next)
+    {
+        foreach(var track in tracks)
+            if(track.IsLocal && !track.Unavailable && IsLocal(track.Cover) && track.LocalPath is {Length:>0} path)
+                next[track.Cover]=new(path);
+    }
     private static string? _disk;
     internal static Action<string>? CacheProblem { get; set; }
     public static void Initialize(string storage,HttpClient? transport=null)
@@ -105,9 +127,15 @@ internal static class Covers
         }
         return false;
     }
-    public static bool IsCoverKey(string? raw) => Format.IsCoverKey(raw);
+    public static bool IsCoverKey(string? raw) => IsLocal(raw)?_local.ContainsKey(raw!):Format.IsCoverKey(raw);
     private static bool TryResolveCover(string? raw,out string id,out bool isSpotify,out string diskStem)
     {
+        if(IsLocal(raw))
+        {
+            id=diskStem=raw!;
+            isSpotify=false;
+            return _local.ContainsKey(id);
+        }
         var slug=Format.AlbumSlug(raw);
         if(slug.Length>0)
         {
@@ -133,7 +161,8 @@ internal static class Covers
     }
     public static BitmapSource? TryGetCached(string? cover,bool large=false,bool portrait=false)
     {
-        if(!TryResolveCover(cover,out _,out _,out var diskStem))return null;
+        // Local cache hits also recheck file availability on the worker.
+        if(IsLocal(cover) || !TryResolveCover(cover,out _,out _,out var diskStem))return null;
         string key=diskStem+"."+(portrait?320:large?640:160);
         lock(_cache)return Cached(key);
     }
@@ -145,7 +174,7 @@ internal static class Covers
         Flight flight;
         lock(_cache)
         {
-            if(Cached(key) is {} image)return image;
+            if(!IsLocal(id) && Cached(key) is {} image)return image;
             if(!_flights.TryGetValue(key,out flight!))
                 _flights.Add(key,flight=new Flight(id,dimension,key,isSpotify,diskStem));
             flight.Readers++;
@@ -199,10 +228,32 @@ internal static class Covers
         catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or FormatException or NotSupportedException or ArgumentException)
         {return null;}
     }
+    private static async Task<BitmapSource?> FetchLocal(string id,int dimension,string key,CancellationToken cancel)
+    {
+        if(!_local.TryGetValue(id,out var entry) || entry.Missing)return null;
+        await _decoders.WaitAsync(cancel).ConfigureAwait(false);
+        try
+        {
+            BitmapSource? hit;
+            lock(_cache)hit=Cached(key);
+            if(hit!=null)return LocalMusicLibrary.IsReadableLocalFile(entry.Path)?hit:null;
+            var bytes=LocalAudioMetadata.ReadArtwork(entry.Path,cancel);
+            cancel.ThrowIfCancellationRequested();
+            if(bytes==null){entry.Missing=true;return null;}
+            var bitmap=Decode(new MemoryStream(bytes,writable:false),dimension);
+            if(!_local.TryGetValue(id,out var current) || current.Path!=entry.Path)return null;
+            Remember(key,bitmap);
+            return bitmap;
+        }
+        catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or FormatException or NotSupportedException or ArgumentException)
+        {entry.Missing=true;return null;}
+        finally{_decoders.Release();}
+    }
     private static async Task<BitmapSource?> Fetch(string id,int dimension,string key,bool isSpotify,string diskStem,CancellationToken cancel)
     {
         try
         {
+            if(IsLocal(id))return await FetchLocal(id,dimension,key,cancel).ConfigureAwait(false);
             var disk=_disk;
             var file=disk==null?null:Path.Combine(disk,isSpotify ? diskStem+".jpg" : key+".jpg");
             if(file!=null)

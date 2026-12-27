@@ -1,3 +1,4 @@
+using System.Windows.Automation;
 using System.Windows.Data;
 using static RadioMixer.UI.Kit;
 using Page=RadioMixer.Models.Page;
@@ -11,6 +12,7 @@ public partial class MainWindow
     private readonly Dictionary<long,bool> _tidalFavoriteInFlight=[];
     private bool IsSaved(Track track)
     {
+        if(track.IsLocal)return false;
         if(TidalLinked && track.Id>0)
         {
             if(_tidalFavoriteInFlight.TryGetValue(track.Id,out bool pending))return pending;
@@ -20,7 +22,7 @@ public partial class MainWindow
     }
     private void UpdateCurrentFavoriteIcon()
     {
-        bool show=CanFavorite;
+        bool show=!LocalOnly && CanFavorite && _current?.IsLocal!=true;
         HeroHeart.Visibility=show?Visibility.Visible:Visibility.Collapsed;
         FooterHeart.Visibility=show?Visibility.Visible:Visibility.Collapsed;
         if(!show)return;
@@ -65,6 +67,7 @@ public partial class MainWindow
     internal void ToggleRowFavorite(Track t)=>Favorite(t);
     private void Favorite(Track t)
     {
+        if(t.IsLocal)return;
         if(!TidalLinked && !SpotifyLinked)return;
         if(!TidalLinked && SpotifyLinked){ToggleSpotifyFavorite(t);return;}
         if(_tidal is not {} tidal)return;
@@ -167,14 +170,34 @@ public partial class MainWindow
     {
         if(inTable && SelectedGroup(t) is {} selected)
         {
+            if(selected.Any(row=>row.IsLocal))
+            {
+                var options=new List<(string,string,Action)>();
+                if(!GameAudio)options.Add(("list-plus",Loc.T("LocalAddToQueue"),()=>EnqueueLocalSelection(selected)));
+                if(_page==Page.LocalFiles)options.Add(("circle-minus",Loc.T("LocalRemove"),()=>RemoveLocalTracks(selected)));
+                if(options.Count>0)Menu(anchor,options.ToArray());
+                return;
+            }
             Menu(anchor,("circle-plus",Loc.F("AddSelectedTracks",Format.Count(selected.Count)),()=>ChooseBatchPlaylist(selected)));
             return;
         }
-        List<(string,string,Action)> items=[
-            ("circle-plus",Loc.T("AddToPlaylist"),()=>AddToList(t))];
-        if(t.AlbumId>0)items.Add(("disc-3",Loc.T("OpenAlbum"),()=>ShowTrackAlbum(t)));
-        items.Add(("search",Loc.T("SearchForArtist"),()=>SearchForArtist(t)));
-        if(!string.IsNullOrEmpty(t.SpotifyUri) && Format.ParseSpotifyTrackId(t.SpotifyUri) is {Length:22} spTid)
+        List<(string,string,Action)> items=[];
+        if(t.IsLocal)
+        {
+            if(!t.Unavailable)
+            {
+                if(!GameAudio)items.Add(("list-plus",Loc.T("LocalAddToQueue"),()=>AddToList(t)));
+                items.Add(("folder-open",Loc.T("LocalShowFolder"),()=>ShowLocalFile(t)));
+            }
+            if(_page!=Page.Queue || !inTable)items.Add(("circle-minus",Loc.T("LocalRemove"),()=>RemoveLocalTracks([t])));
+        }
+        else
+        {
+            items.Add(("circle-plus",Loc.T("AddToPlaylist"),()=>AddToList(t)));
+            if(t.AlbumId>0)items.Add(("disc-3",Loc.T("OpenAlbum"),()=>ShowTrackAlbum(t)));
+            items.Add(("search",Loc.T("SearchForArtist"),()=>SearchForArtist(t)));
+        }
+        if(!LocalOnly && !t.IsLocal && !string.IsNullOrEmpty(t.SpotifyUri) && Format.ParseSpotifyTrackId(t.SpotifyUri) is {Length:22} spTid)
             items.Add(("external-link",Loc.T("OpenInSpotify"),()=>Safe(()=>OpenValidatedSpotifyUrl($"https://open.spotify.com/track/{spTid}"))));
         if(inTable && _page==Page.Playlist && _activeList is {} mix && Editable(mix))
         {
@@ -188,19 +211,25 @@ public partial class MainWindow
             items.Add(("minus-circle",removeLabel,
                 ()=>Confirm(Loc.T("RemoveTrack"),Loc.F("ConfirmTrackRemoval",t.Title,mix.Title),Loc.T("Remove"),()=>ChangeTrack(mix,t,true))));
         }
-        if(inTable && _page==Page.Queue)items.Add(("list-minus",Loc.T("RemoveFromQueue"),()=>{
-            int index=_queue.FindIndex(x=>ReferenceEquals(x,t));
-            if(index<0)index=_queue.FindIndex(x=>x.Id==t.Id);
-            bool wasCurrent=index>=0 && index==_queueIndex;
-            if(index>=0){_queue.RemoveAt(index);if(index<=_queueIndex)_queueIndex--;}
-            if(GameIntegrationEnabled && _awaitingGame!=null && index==0){NewPlayRequest();NowPlaying(true);Notify(Loc.T("TransferToGameCanceled"));}
-            else if(wasCurrent)NowPlaying(true);
-            QueuePage();
-        }));
+        if(inTable && _page==Page.Queue)items.Add(("list-minus",Loc.T("RemoveFromQueue"),()=>RemoveFromQueue(t)));
         Menu(anchor,items.ToArray());
+    }
+    private void RemoveFromQueue(Track t)
+    {
+        int index=_queue.FindIndex(x=>ReferenceEquals(x,t));
+        if(index<0)index=_queue.FindIndex(x=>x.Id==t.Id);
+        if(index<0)return;
+        bool wasCurrent=index==_queueIndex;
+        _queueTrimmed=true;
+        _queue.RemoveAt(index);
+        if(index<=_queueIndex)_queueIndex--;
+        if(GameIntegrationEnabled && _awaitingGame!=null && index==0){NewPlayRequest();NowPlaying(true);Notify(Loc.T("TransferToGameCanceled"));}
+        else if(wasCurrent)NowPlaying(true);
+        if(_page==Page.Queue)QueuePage();
     }
     internal void AddToList(Track t)
     {
+        if(t.IsLocal){AddToQueue(t);return;}
         var list=V();
         var summary=GridOf("50 *").Put(list);
         new AlbumArt(t.Cover,40,5){HorizontalAlignment=HorizontalAlignment.Left}.Put(summary);
@@ -335,6 +364,12 @@ public partial class MainWindow
     }
     private void ListMenu(MenuAnchor anchor,Mix m,bool includePin=true)
     {
+        if(m.Id==LocalStationId)
+        {
+            if(Store.IsStationDisabled(m.Id))DisabledStationMenu(anchor,m.Id,LocalStationName);
+            else StationMenu(anchor,m.Id);
+            return;
+        }
         List<(string,string,Action)> items=[("list-music",Loc.T("Open"),()=>OpenList(m))];
         if(includePin && CanPinPlaylist(m))
         {
@@ -715,6 +750,7 @@ public partial class MainWindow
     }
     private void StationsPage()
     {
+        if(LocalOnly){DeviceRadioPage();return;}
         if(!GameIntegrationEnabled)
         {
             if(_page==Page.Stations)Navigate(Page.Library);
@@ -727,6 +763,7 @@ public partial class MainWindow
                 "radio",ActionButton(Loc.T("AuthorizeTidal"),RequestTidalAccess,"arrow-up-right","Text")).Put(area,0,1);
             return;
         }
+        EnsureLocalIndex();
         _activeList=null;
         // A toggle, a reorder or a refresh can rebuild this page while the
         // listener is working on the last stations. Keep their place.
@@ -814,10 +851,11 @@ public partial class MainWindow
             bool dj=station==null;
             string key=station?.Id??"DJ_MIXER";
             bool active=!disabled && Store.LastStation==key;
-            var mix=_stationData.GetValueOrDefault(key)??_library.FirstOrDefault(m=>m.Id==key);
-            var linked=dj?null:LinkedPlaylist(key);
+            bool local=key==LocalStationId;
+            var mix=StationDisplayMix(key)??_library.FirstOrDefault(m=>m.Id==key);
+            var linked=dj || local?null:LinkedPlaylist(key);
             string title=dj?Store.MainStation:mix!=null?PlaylistLabel(mix):disabled?Loc.T("Station"):StationTitle(key);
-            int count=mix==null || dj ? -1 : DisplayTrackCount(mix);
+            int count=mix==null || dj ? -1 : StationDisplayCount(mix);
             string duration=dj ? "" : PlaylistDisplayDuration(mix,linked);
             hasCounts|=count>=0;
             hasTimes|=duration.Length>0;
@@ -841,10 +879,10 @@ public partial class MainWindow
                 subtitle.Measure(new Size(double.PositiveInfinity,double.PositiveInfinity));
                 double required=Math.Ceiling(subtitle.DesiredSize.Width)+2;
                 bool separateColumns=false;
-                bool isStoredSpotifyMirror=OwnRadioList(key) && (Store.Prefs.SpotifySources.ContainsKey(key) || Store.Prefs.SpotifyMirrors.ContainsValue(key));
-                bool isStoredTidalMirror=OwnRadioList(key) && (Store.Prefs.StationSources.ContainsKey(key) || Store.Prefs.TidalMirrors.ContainsValue(key));
-                bool isStoredAppleMusic=OwnRadioList(key) && AppleMusicSourceOf(key)!=null;
-                string provider=linked switch
+                bool isStoredSpotifyMirror=!local && OwnRadioList(key) && (Store.Prefs.SpotifySources.ContainsKey(key) || Store.Prefs.SpotifyMirrors.ContainsValue(key));
+                bool isStoredTidalMirror=!local && OwnRadioList(key) && (Store.Prefs.StationSources.ContainsKey(key) || Store.Prefs.TidalMirrors.ContainsValue(key));
+                bool isStoredAppleMusic=!local && OwnRadioList(key) && AppleMusicSourceOf(key)!=null;
+                string provider=local?Loc.T("LocalRadioDevice"):linked switch
                 {
                     {Kind:ListKind.SpotifyPlaylist,Owned:true}=>Loc.T("MySpotifyStation"),
                     {Kind:ListKind.SpotifyPlaylist,Owned:false}=>Loc.T("FollowedSpotifyStation"),
@@ -858,14 +896,14 @@ public partial class MainWindow
                        isStoredTidalMirror || mix?.Kind is ListKind.Personal or ListKind.Favorites or ListKind.PublicPlaylist?"TIDAL":"ONDA"
                 };
                 var compact=provider+" · "+detail;
-                if(linked!=null)
+                if(local || linked!=null)
                 {
                     subtitle.Text=compact;
                     subtitle.Measure(new Size(double.PositiveInfinity,double.PositiveInfinity));
                     required=Math.Ceiling(subtitle.DesiredSize.Width)+2;
                 }
                 void FitSummary()=>subtitle.Text=separateColumns?provider:
-                    linked!=null?(subtitle.ActualWidth>=required?compact:provider):
+                    local || linked!=null?(subtitle.ActualWidth>=required?compact:local?detail:provider):
                     subtitle.ActualWidth>=required?summary:detail;
                 adapt.Add((detailed,wide=>{separateColumns=wide;FitSummary();}));
                 subtitle.SizeChanged+=(_,e)=>{if(e.WidthChanged)FitSummary();};
@@ -873,7 +911,7 @@ public partial class MainWindow
             V(Text(title,13.5,disabled?"Muted":active?"Signal":"Text",650),subtitle)
                 .Put(info,1).VerticalAlignment=VerticalAlignment.Center;
             var open=ButtonOf(info,()=>OpenStation(key),Loc.T("OpenPrefix")+title).Put(row,1);
-            open.ToolTip=title+"\n"+summary+(dj?"":"\n"+key);
+            open.ToolTip=title+"\n"+summary+(dj?"":"\n"+(local?Loc.T("LocalRadioHint"):key));
             open.HorizontalContentAlignment=HorizontalAlignment.Stretch;
             open.Padding=new Thickness(6,0,8,0);
             open.Height=54;
@@ -946,7 +984,9 @@ public partial class MainWindow
         if(startLibrary)
         {
             Line(1,"Subtle").Put(content);
-            LibraryStart(radio:true).Spaced(0,26,0,12).Put(content);
+            LibraryStart(radio:true).Spaced(0,20,0,12).Put(content);
+            var local=LocalStationChoice(inDialog:false).Put(content);
+            local.MaxWidth=590;
         }
         for(int i=0;i<Store.Stations.Count;i++)StationRow(Store.Stations[i],i);
         if(Store.Prefs.DisabledStations.Count>0)
@@ -1045,6 +1085,11 @@ public partial class MainWindow
         if(!GameIntegrationEnabled)return;
         Safe(()=>{
             Store.SetStationEnabled(key,enabled);
+            if(LocalOnly && key==LocalStationId)
+            {
+                if(enabled)RegisterGamePlugin();
+                RefreshGameIntegration();
+            }
             ShowStations();
             if(_page==Page.Stations)StationsPage();
             else if(_page==Page.Library)LibraryPage();
@@ -1124,10 +1169,14 @@ public partial class MainWindow
             ("radio",Loc.T("EnableInGame"),()=>ToggleStationEnabled(key,true)),
             ("list-music",Loc.T("OpenStation"),()=>OpenStation(key))
         ];
-        StationSourceAction(opts,key);
-        RenameStationAction(opts,key);
-        CloneAction(opts,RadioEntry(key));
-        opts.Add(("copy",Loc.T("CopyId"),()=>CopyId(key)));
+        if(key==LocalStationId)opts.Add(("pencil",Loc.T("Rename"),()=>EditLocalStationName(false)));
+        else
+        {
+            StationSourceAction(opts,key);
+            RenameStationAction(opts,key);
+            CloneAction(opts,RadioEntry(key));
+            opts.Add(("copy",Loc.T("CopyId"),()=>CopyId(key)));
+        }
         opts.Add(("trash-2",Loc.T("RemovePermanentlyFromRadio"),()=>Confirm(Loc.T("RemoveFromRadio"),Loc.F("ConfirmRadioRemoval",title),Loc.T("Remove"),()=>Safe(()=>{
             if(!GameIntegrationEnabled)return;
             Store.RemoveDisabledStation(key);
@@ -1139,7 +1188,7 @@ public partial class MainWindow
     private void SetDefault(string key)=>Safe(()=>{
         if(!GameIntegrationEnabled)return;
         Store.SetLastStation(key);ShowStations();
-        if(_api.Personal)Run(()=>_api.PrepareStation(key,GameIntegrationToken),true);
+        if(key!=LocalStationId && _api.Personal)Run(()=>_api.PrepareStation(key,GameIntegrationToken),true);
         if(_page==Page.Stations)StationsPage();
         Notify(_link.Connected?Loc.T("StationSavedForStartup"):Loc.T("StartupStationSaved"));
     });
@@ -1149,7 +1198,7 @@ public partial class MainWindow
         bool applied=false;
         Safe(()=>{
             Store.SaveConfig(stations:edited);
-            if(added!=null)_stationData[added.Id]=added;
+            if(added!=null && added.Id!=LocalStationId)_stationData[added.Id]=added;
             ShowStations();if(_page==Page.Stations)StationsPage();else if(_page==Page.Library)LibraryPage();else if(_page==Page.Playlist&&_activeList!=null)DrawList(_activeList);
             Notify(_link.Connected?Loc.T("RestartForStations"):Loc.T("StationsSaved"));
             applied=true;
@@ -1166,16 +1215,20 @@ public partial class MainWindow
     private void StationMenu(MenuAnchor anchor,string key)
     {
         if(!GameIntegrationEnabled)return;
-        if(NeedsPlaybackConsent){RequestTidalAccess();return;}
+        if(key!=LocalStationId && NeedsPlaybackConsent){RequestTidalAccess();return;}
         List<(string,string,Action)> opts=[("list-music",Loc.T("OpenStation"),()=>OpenStation(key))];
         if(_link.Connected)opts.Add(("radio",Loc.T("TuneInGame"),()=>TuneStationInGame(key)));
         opts.Add(("circle-dot",Loc.T("UseAtStartup"),()=>SetDefault(key)));
         if(key!="DJ_MIXER")
         {
-            StationSourceAction(opts,key);
-            RenameStationAction(opts,key);
-            CloneAction(opts,RadioEntry(key));
-            if(!Store.IsPersonal)opts.Add(("copy",Loc.T("CopyId"),()=>CopyId(key)));
+            if(key==LocalStationId)opts.Add(("pencil",Loc.T("Rename"),()=>EditLocalStationName(false)));
+            else
+            {
+                StationSourceAction(opts,key);
+                RenameStationAction(opts,key);
+                CloneAction(opts,RadioEntry(key));
+                if(!Store.IsPersonal)opts.Add(("copy",Loc.T("CopyId"),()=>CopyId(key)));
+            }
             opts.Add(("radio",Loc.T("ManageRadio"),()=>Navigate(Page.Stations)));
             opts.Add(("eye-off",Loc.T("DisableInGame"),()=>ToggleStationEnabled(key,false)));
             opts.Add(("minus",Loc.T("RemoveFromRadio"),()=>Confirm(Loc.T("RemoveFromRadio"),Loc.F("ConfirmWheelRemoval",StationTitle(key)),Loc.T("Remove"),()=>ApplyStations(Store.Stations.Where(st=>st.Id!=key).ToList()))));
@@ -1183,10 +1236,48 @@ public partial class MainWindow
         else opts.Add(("settings",Loc.T("RadioSettings"),()=>Navigate(Page.Settings)));
         Menu(anchor,opts.Select(o=>(o.Item1,o.Item2,StationCommand(o.Item3))).ToArray());
     }
+    private Button LocalStationChoice(bool inDialog)
+    {
+        var mix=LocalStationMix();
+        string title=PlaylistLabel(mix);
+        bool disabled=Store.IsStationDisabled(LocalStationId);
+        string action=Loc.T(disabled?"EnableInGame":mix.Tracks.Count==0?"LocalAddFiles":"AddToRadio");
+        var row=GridOf("48 * auto");
+        MixArt(mix,38).Put(row).HorizontalAlignment=HorizontalAlignment.Left;
+        string detail=Loc.T("LocalRadioDevice")+(mix.Tracks.Count>0?"  ·  "+Format.Count(mix.Tracks.Count):"");
+        V(Text(title,13.5,"Text",600),Text(detail,12,"Muted").Spaced(0,2)).Put(row,1)
+            .VerticalAlignment=VerticalAlignment.Center;
+        H(Icon(disabled?"radio":"plus",17,"Signal"),Text(action,12.5,"Signal",600).Spaced(6)).Spaced(8).Put(row,2);
+        var button=ButtonOf(row,StationCommand(()=>
+        {
+            if(inDialog)EndDialog();
+            AddLocalStation();
+        }),Loc.T("LocalRadioHint"));
+        AutomationProperties.SetAutomationId(button,inDialog?"AddLocalStation":"StartLocalStation");
+        AutomationProperties.SetName(button,title+" · "+action);
+        button.HorizontalContentAlignment=HorizontalAlignment.Stretch;
+        button.Padding=new Thickness(7,0,10,0);
+        button.Height=54;
+        return button;
+    }
     private void AddStationDialog()
     {
         if(!GameIntegrationEnabled)return;
-        if(!_api.SignedIn){Account();return;}
+        EnsureLocalIndex();
+        bool canAddLocal=!Store.Stations.Any(s=>s.Id==LocalStationId);
+        var wrapper=V(Paragraph(Loc.T(canAddLocal && !_api.SignedIn?"LocalRadioHint":"StationSlotHint")).Spaced(0,0,0,12));
+        if(canAddLocal)
+        {
+            LocalStationChoice(inDialog:true).Put(wrapper);
+            Line(1,"Subtle").Spaced(0,8,0,8).Put(wrapper);
+        }
+        if(!_api.SignedIn)
+        {
+            Paragraph(Loc.T("SignInForPlaylists")).Spaced(0,4,0,10).Put(wrapper);
+            CollectionAction("SignIn",()=>{EndDialog();Account();},"user-round").Put(wrapper);
+            Modal(Loc.T("AddStation"),wrapper);
+            return;
+        }
         bool AlreadyOnRadio(Mix mix)=>OnWheel(mix.Id) || (RadioIdFor(mix) is {} radioId && OnWheel(radioId));
         var choicesList=new List<Mix>();
         if(TidalLinked)
@@ -1203,7 +1294,6 @@ public partial class MainWindow
         }
         choicesList.AddRange(_library.Where(m=>!AlreadyOnRadio(m) && CanUseStation(m) && !IsRadioCopy(m.Id) &&
             ((!TidalLinked && !SpotifyLinked) || AppleMusicSourceOf(m.Id)!=null)));
-        var wrapper=V(Paragraph(Loc.T("StationSlotHint")).Spaced(0,0,0,12));
         var choices=V();
         foreach(var m in choicesList)
         {
@@ -1224,9 +1314,9 @@ public partial class MainWindow
             b.Height=52;
             b.Put(choices);
         }
-        if(choices.Children.Count==0)
+        if(choices.Children.Count==0 && !canAddLocal)
             Paragraph(TidalLinked||SpotifyLinked?Loc.T("AllStationsInUse"):Loc.T("ChooseTidalOrId")).Spaced(0,0,0,10).Put(choices);
-        var scroll=Scroll(choices);scroll.MaxHeight=6*52;scroll.Put(wrapper);
+        var scroll=Scroll(choices);scroll.MaxHeight=(canAddLocal?5:6)*52;scroll.Put(wrapper);
         var extra=H(
             CollectionAction("StationIdOrLink",()=>{
                 EndDialog();Prompt(Loc.T("AddStation"),Loc.T("StationIdHint"),"",Loc.T("Add"),id=>RunStationCommand(async token=>{
@@ -1262,7 +1352,7 @@ public partial class MainWindow
         extra.Spaced(0,12).Put(wrapper);
         Modal(Loc.T("AddStation"),wrapper);
     }
-    private bool CanUseStation(Mix m) => GameIntegrationEnabled && !Store.LibraryOnly && Format.ValidId(m.Id,Store.IsPersonal)
+    private bool CanUseStation(Mix m) => GameIntegrationEnabled && !Store.LibraryOnly && m.Id!=LocalStationId && Format.ValidId(m.Id,Store.IsPersonal)
         && (!Store.IsPersonal || _api.SignedIn && (m.Id=="favorites" || _library.Any(item=>item.Id==m.Id)));
     private bool AddStation(Mix m)
     {

@@ -30,7 +30,7 @@ public partial class MainWindow
     private bool HasMediaSession => !(_shutting || _signingIn) &&
         (_link.Current is { Tuned: true } live
             ? !live.RequiresAuth || (live.Authorized && _api.SignedIn)
-            : !GameAudio && DesktopPlayback && (_player.Open || _loadingAudio != null || HasResumePoint));
+            : !GameAudio && CanPlayOnDesktop(_current) && (_player.Open || _loadingAudio != null || HasResumePoint));
 
     private void ConfigureMediaKeys(HwndSource source)
     {
@@ -103,7 +103,7 @@ public partial class MainWindow
     }
 
     private bool CanUseMediaKeys => HasMediaSession ||
-        (!_shutting && !_signingIn && !GameAudio && DesktopPlayback && _current != null && !Overlay.IsVisible);
+        (!_shutting && !_signingIn && !GameAudio && CanPlayOnDesktop(_current) && _current != null && !Overlay.IsVisible);
 
     private bool HandleMediaKey(KeyEventArgs e)
     {

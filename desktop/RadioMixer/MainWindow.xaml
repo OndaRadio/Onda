@@ -211,13 +211,16 @@
                         </Button>
                         <Button shell:WindowChrome.IsHitTestVisibleInChrome="True" x:Name="RailToggle" HorizontalAlignment="Right" Margin="0,0,10,0" Width="32" Height="32" Style="{StaticResource Round}" Click="ToggleSidebar"/>
                     </Grid>
-                    <Border Grid.Column="1" Background="#1E1E1E" Height="36" CornerRadius="18"
+                    <Border x:Name="HistoryButtons" Grid.Column="1" Background="#1E1E1E" Height="36" CornerRadius="18"
                             Margin="16,0,0,0" VerticalAlignment="Center" Padding="3,0">
                       <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                         <Button x:Name="BackButton" shell:WindowChrome.IsHitTestVisibleInChrome="True" Width="32" Height="32" Style="{StaticResource Round}" Click="BackButtonClick" ToolTip="{DynamicResource UI.Back}" AutomationProperties.Name="{DynamicResource UI.Back}"/>
                         <Button x:Name="ForwardButton" shell:WindowChrome.IsHitTestVisibleInChrome="True" Width="32" Height="32" Style="{StaticResource Round}" Click="ForwardButtonClick" ToolTip="{DynamicResource UI.Forward}" AutomationProperties.Name="{DynamicResource UI.Forward}"/>
                       </StackPanel>
                     </Border>
+                    <StackPanel x:Name="LocalNavigation" Grid.Column="2" Visibility="Collapsed" Orientation="Horizontal"
+                                shell:WindowChrome.IsHitTestVisibleInChrome="True" HorizontalAlignment="Left"
+                                VerticalAlignment="Center" Margin="16,0,0,0"/>
                     <Border x:Name="SearchBorder" shell:WindowChrome.IsHitTestVisibleInChrome="True" Grid.Column="3" Background="#1E1E1E" SizeChanged="SearchWidthChanged" Height="36" CornerRadius="18" BorderBrush="#1E1E1E" BorderThickness="1" VerticalAlignment="Center" MouseLeftButtonDown="FocusSearch">
                         <Grid Margin="12,0,8,0">
                             <Grid.ColumnDefinitions><ColumnDefinition Width="20"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>

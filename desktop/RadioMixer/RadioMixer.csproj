@@ -47,6 +47,7 @@
     <!-- Onda.Attest.dll is intentionally NOT bundled as <Content> so it stays outside single-file embedding;
          Publish.ps1 builds and copies it side-by-side next to ONDA.exe after ONDA.exe is produced. -->
     <PackageReference Include="NAudio.Wasapi" Version="2.2.1" />
+    <PackageReference Include="NVorbis" Version="0.10.5" />
     <ProjectReference Include="..\Updates\RadioMixer.Updates.csproj"/>
     <Resource Include="Assets\Fonts\*.ttf;Assets\RadioMixer.ico;Assets\icons.json" />
     <EmbeddedResource Include="Localization\Translations.json" LogicalName="RadioMixer.Translations.json" />

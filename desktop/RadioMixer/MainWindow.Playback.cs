@@ -18,7 +18,9 @@ public partial class MainWindow
     private double _previousVolume=.5;
     private string? _linkMessage;
     private CancellationTokenSource? _loadingAudio;
-    private bool DesktopPlayback=>!_choosingUsageMode && !_link.Connected && _api.CanStreamDesktop;
+    private bool DesktopPlayback=>!LocalOnly && !_choosingUsageMode && !_link.Connected && _api.CanStreamDesktop;
+    private bool CanPlayOnDesktop(Track? track)=>track?.IsLocal==true
+        ? !_choosingUsageMode && !_link.Connected : DesktopPlayback;
     private bool GameAudio=>GameIntegrationEnabled && (_link.Connected||_awaitingGame!=null);
     private bool _changingShuffle;
     private bool _playingDjMix,_refillingDjMix;
@@ -30,9 +32,42 @@ public partial class MainWindow
     private bool? _activeOrder;
     private List<Track> _originalOrder=[];
     private (CancellationTokenSource Source,PendingPages Pages)? _followingPlaylist;
+    // At a page boundary the last loaded track needn't be the last song.
+    // Keep at most one Next tied to this exact load. A newer transport action
+    // cancels it, and an unrelated view can never fulfil it.
+    private (CancellationTokenSource Load,bool Automatic)? _advanceAfterLoad;
+    private CancellationTokenSource? PendingQueueLoad =>
+        _gameHandoffHydrateCts is {IsCancellationRequested:false} handoff ? handoff :
+        _followingPlaylist is {} page && !page.Source.IsCancellationRequested &&
+        (_readingPlaylist==page.Source || _viewTask!=page.Source) ? page.Source : null;
+
+    private bool WaitForQueueTail(bool automatic)
+    {
+        if(GameAudio || _queue.Count==0 || _queueIndex!=_queue.Count-1 ||
+            _resolvingSpotifyAudio!=null || PendingQueueLoad is not {} request)return false;
+        if(!automatic || _advanceAfterLoad?.Load!=request)_advanceAfterLoad=(request,automatic);
+        if(!automatic)Notify(Loc.T("Loading"));
+        return true;
+    }
+
+    private void TryDeferredAdvance(CancellationTokenSource request,bool finished=false,bool interrupted=false)
+    {
+        if(_advanceAfterLoad is not {} pending || pending.Load!=request)return;
+        if(!finished && _queueIndex+1>=_queue.Count)return;
+        _advanceAfterLoad=null;
+        if(_shutting || request.IsCancellationRequested || GameAudio)return;
+        if(_queueIndex+1<_queue.Count || (!pending.Automatic && !interrupted))Advance(1);
+        else
+        {
+            if(interrupted && !pending.Automatic)Notify(Loc.T("QueueLoadingInterrupted"));
+            NowPlaying(true);
+        }
+    }
+
     private void StopFollowingPlaylist()
     {
         if(_followingPlaylist is not {} cursor)return;
+        if(_advanceAfterLoad?.Load==cursor.Source)_advanceAfterLoad=null;
         _followingPlaylist=null;
         if(cursor.Source!=_viewTask)cursor.Source.Cancel();
     }
@@ -47,13 +82,20 @@ public partial class MainWindow
             AppendPlaylistPages(cursor.Pages,loaded);
             _followingPlaylist=(request,cursor.Pages with {Received=loaded.Count});
         }
-        if(!finished)return;
+        if(!finished){TryDeferredAdvance(request);return;}
         _followingPlaylist=null;
-        if(!cursor.Pages.Shuffle)return;
-        int split=Math.Clamp(_queueIndex+1,0,_queue.Count);
-        var heard=_queue.Take(split).Select(t=>t.Id).ToHashSet();
-        _queue=[.._queue.Take(split),..SmartShuffled(_queue.Skip(split).Where(t=>!heard.Contains(t.Id)),_queue.Take(split))];
-        if(_page==Page.Queue)QueuePage();
+        if(cursor.Pages.Shuffle)
+        {
+            if(!CompleteSingleShuffle())
+            {
+                int split=Math.Clamp(_queueIndex+1,0,_queue.Count);
+                var heard=_queue.Take(split).Select(t=>t.Id).ToHashSet();
+                _queue=[.._queue.Take(split),..SmartShuffled(_queue.Skip(split).Where(t=>!heard.Contains(t.Id)),_queue.Take(split))];
+            }
+            if(_page==Page.Queue)QueuePage();
+        }
+        TryDeferredAdvance(request,finished:true);
+        RefreshTaskbarTransport();
     }
     private string PlayCaption=>_link.Connected?Loc.T("SendToGame"):NeedsPlaybackConsent?Loc.T("Authorize"):Loc.T("Play");
     private CancellationTokenSource? _playRequest;
@@ -63,6 +105,7 @@ public partial class MainWindow
     private int _playRevision;
     private void NewPlayRequest(bool refreshUi=true,bool cancelHandoffHydration=true)
     {
+        _advanceAfterLoad=null;
         _pendingResume=null;
         _pendingGameHandoff=null;
         ClearPcToGameHandoff();
@@ -100,8 +143,9 @@ public partial class MainWindow
             {NowPlaying(true);return;}
             if(_repeat && _current!=null && _queueIndex>=0 && _queueIndex<_queue.Count && _queue[_queueIndex].Id==_current.Id)
                 StartDesktop(_current);
-            else if(_queueIndex+1<_queue.Count)Advance(1);
-            else NowPlaying(true);
+            else if(_queueIndex+1<_queue.Count || CompleteSingleShuffle() ||
+                    (DesktopShuffle && _queue.Count>0 && RemovedFromSource))Advance(1);
+            else if(!WaitForQueueTail(automatic:true))NowPlaying(true);
         };
         _player.Failed+=ex=>{
             if(_shutting||_link.Connected)return;
@@ -118,7 +162,7 @@ public partial class MainWindow
     private void UpdateOrder()
     {
         _repeatButton.Content=Icon(_repeat?"repeat-1":"repeat",17,_repeat?"Signal":"Muted");
-        _repeatButton.IsEnabled=DesktopPlayback;
+        _repeatButton.IsEnabled=CanPlayOnDesktop(_current);
         bool shuffle=_link.Current is {ShuffleSupported:true} live ? live.Shuffle : DesktopShuffle;
         _activeOrder=shuffle;
         void SetShuffleButton(Button button,double size)
@@ -174,7 +218,7 @@ public partial class MainWindow
         if(_pendingPages is {} tail)_pendingPages=tail with {Shuffle=Store.Prefs.Shuffle};
         if(_followingPlaylist is {} follow)_followingPlaylist=(follow.Source,follow.Pages with {Shuffle=Store.Prefs.Shuffle});
         if(_awaitingGame!=null)_awaitingOrder=Store.Prefs.Shuffle;
-        else if(_queue.Count>1)
+        else if(!CompleteSingleShuffle() && _queue.Count>1)
         {
             if(DesktopShuffle)
             {
@@ -197,10 +241,10 @@ public partial class MainWindow
                 }
             }
             else RestoreQueueOrder(alignCurrent:true);
-            if(_page==Page.Queue)QueuePage();
-            RefreshNowPanel();
-            RefreshTaskbarTransport();
         }
+        if(_page==Page.Queue)QueuePage();
+        RefreshNowPanel();
+        RefreshTaskbarTransport();
         Notify(DesktopShuffle?Loc.T("ShuffleEnabledForUpcomingTracks"):Loc.T("PlaylistOrderRestored"));
     }
     private static string ArtistKey(Track t)=>t.Artist.Split(',')[0].Trim().Normalize().ToUpperInvariant();
@@ -217,16 +261,17 @@ public partial class MainWindow
     internal static List<Track> Shuffled(IEnumerable<Track> tracks)=>SmartShuffle.Shuffle(tracks);
     private string PreferredActiveGameStation()
     {
-        if(_link.Current is { Tuned: true, StationId.Length: > 0 } st)
-            return st.StationId;
-        return Store.PreferredGameStation();
+        // Catalog play/queue commands must never target the device's station.
+        string station=_link.Current is { Tuned: true, StationId.Length: > 0 } st
+            ? st.StationId : Store.PreferredGameStation();
+        return station==LocalStationId ? "DJ_MIXER" : station;
     }
     private string? ResolveStationForMix(Mix? mix)
     {
-        if(mix==null)return null;
+        if(mix==null || mix.Id==LocalStationId)return null;
         if(mix.Id=="DJ_MIXER")return "DJ_MIXER";
         if(Store.Stations.Any(s=>s.Id==mix.Id))return mix.Id;
-        if(RadioIdFor(mix) is {} mirrored && Store.Stations.Any(s=>s.Id==mirrored))
+        if(RadioIdFor(mix) is {} mirrored && mirrored!=LocalStationId && Store.Stations.Any(s=>s.Id==mirrored))
             return mirrored;
         return null;
     }
@@ -277,9 +322,65 @@ public partial class MainWindow
         singleTrackOnly=true;
         return PreferredActiveGameStation();
     }
+    // The plugin reports positive IDs for both sources. A file can only be
+    // resolved by its station and the device index, never by a catalog lookup.
+    private static bool MatchesLiveTrack(PlayState live,Track? song) =>
+        live.Id>0 && song!=null && (live.StationId==LocalStationId
+            ? song.IsLocal && song.Id==-live.Id
+            : !song.IsLocal && song.Id==live.Id);
+
+    private static bool SameGameRecording(PlayState left,PlayState right) =>
+        left.Id==right.Id && (left.StationId==LocalStationId)==(right.StationId==LocalStationId);
+
+    private Track? IndexedLocalStationTrack(long nativeId) =>
+        nativeId>0 && Track.IsLocalId(-nativeId) &&
+        FindLocalStationTrack(nativeId) is {IsLocal:true,Unavailable:false} song && song.Id==-nativeId ? song : null;
+
+    private bool CanControlGamePlayback()
+    {
+        if(LocalOnly && _link.Connected)
+        {
+            if(_link.Current is { DeviceOnly:true, StationId:LocalStationId, RequiresAuth:false, Authorized:false })return true;
+            Notify(Loc.T("RestartWithPlugin"));return false;
+        }
+        if(_link.Connected && Store.RequiresProfile && _link.Current?.RequiresAuth!=true)
+        {Notify(Loc.T("RestartWithPlugin"));return false;}
+        if(_link is {Connected:true, Current.RequiresAuth:true, Current.Authorized:false})
+        {if(!_api.SignedIn)Account();else Notify(_link.Notice.Length>0?_link.Notice:Loc.T("ConnectingToTheRadio"));return false;}
+        return true;
+    }
+
+    private void TuneLocalStationInGame(Track? track=null)
+    {
+        if(!GameIntegrationEnabled || !_link.Connected || !Store.Stations.Any(s=>s.Id==LocalStationId))
+        {Notify(Loc.T("LocalDesktopOnly"));return;}
+        if(!LocalOnly && _link.Current is {RequiresAuth:true} && !_api.SignedIn){Account();return;}
+        if(!CanControlGamePlayback())return;
+        EnsureLocalIndex();
+        if(track!=null && (!track.IsLocal || track.Unavailable || !Track.IsLocalId(track.Id) ||
+            IndexedLocalStationTrack(-track.Id)==null))
+        {Notify(Loc.T("LocalTrackMissing"));return;}
+
+        NewPlayRequest();
+        ClearAudioNote();
+        int revision=_playRevision;
+        // Never send a filename, a desktop queue, or a generic play command.
+        object command=track==null
+            ? new {cmd="tune",station=LocalStationId}
+            : new {cmd="local",station=LocalStationId,localId=-track.Id};
+        RunStationCommand(async token=>{
+            if(track==null)await _link.Send(command,token);
+            else if(!await _link.SendLocalSelection(command,token,()=>!_shutting && revision==_playRevision &&
+                _link.Connected && Store.Stations.Any(s=>s.Id==LocalStationId)))return;
+            if(!_shutting && revision==_playRevision)
+                Notify(Loc.F(track==null?"SwitchedToInGame":"SentToInGame",StationTitle(LocalStationId)));
+        });
+    }
+
     private void TuneStationInGame(string stationKey,bool clearManualQueue=false)
     {
         if(!_link.Connected)return;
+        if(stationKey==LocalStationId){TuneLocalStationInGame();return;}
         ClearAudioNote();
         Run(async()=>{
             if(clearManualQueue) await _link.Send(new { cmd="clear_queue", station=stationKey }, Life);
@@ -300,6 +401,7 @@ public partial class MainWindow
     {
         var origin=collection==null ? null :
             ReferenceEquals(collection,_queue) ? _playbackOrigin :
+            _page==Page.LocalFiles && start.IsLocal ? LocalFilesMix() :
             _page==Page.Playlist && _activeList is {} active &&
                 (ReferenceEquals(collection,_visibleTracks) || ReferenceEquals(collection,active.Tracks))
                 ? active : AvailableLists().FirstOrDefault(m=>ReferenceEquals(collection,m.Tracks));
@@ -308,15 +410,19 @@ public partial class MainWindow
 
     private void PlaySelection(Track start,IEnumerable<Track>? collection,bool? shuffle,Mix? origin)
     {
-        if(_restoringProfile){Notify(Loc.T("Loading"));return;}
+        if(LocalOnly && !start.IsLocal)return;
+        if(start.IsLocal)
+        {
+            if(_link.Connected){TuneLocalStationInGame(start);return;}
+            if(!CanPlayOnDesktop(start)){Notify(Loc.T("LocalDesktopOnly"));return;}
+            if(start.Unavailable){Notify(Loc.T("LocalTrackMissing"));return;}
+        }
+        else if(_restoringProfile){Notify(Loc.T("Loading"));return;}
         NewPlayRequest();
         CancelGameHandoffHydration();
-        if(Store.RequiresProfile && !_api.SignedIn){Account();return;}
-        if(NeedsPlaybackConsent){RequestTidalAccess();return;}
-        if(_link.Connected && Store.RequiresProfile && _link.Current?.RequiresAuth!=true)
-        {Notify(Loc.T("RestartWithPlugin"));return;}
-        if(_link is {Connected:true, Current.RequiresAuth:true, Current.Authorized:false})
-        { if(!_api.SignedIn)Account();else Notify(_link.Notice.Length>0?_link.Notice:Loc.T("ConnectingToTheRadio"));return;}
+        if(!start.IsLocal && Store.RequiresProfile && !_api.SignedIn){Account();return;}
+        if(!start.IsLocal && NeedsPlaybackConsent){RequestTidalAccess();return;}
+        if(!CanControlGamePlayback())return;
         if(!IsTrackAvailable(start)){Notify(Loc.T(start.SpatialOnly?"DjSpatialOnly":"DjUnavailable"));return;}
         if(!start.IsResolved && !string.IsNullOrEmpty(start.SpotifyUri))
         {
@@ -331,12 +437,12 @@ public partial class MainWindow
             i=rows.FindIndex(t=>string.Equals(t.SpotifyUri,start.SpotifyUri,StringComparison.Ordinal));
             if(i>=0 && start.IsResolved && !rows[i].IsResolved)rows[i]=start;
         }
-        if(i<0 && DesktopPlayback && origin!=null){Notify(Loc.T("TrackNoLongerInList"));return;}
+        if(i<0 && CanPlayOnDesktop(start) && origin!=null){Notify(Loc.T("TrackNoLongerInList"));return;}
         if(i<0){rows.Insert(0,start);i=0;}
         bool supports=_link.Current?.ShuffleSupported==true;
         bool dj=ReferenceEquals(collection,_djMixTracks) || origin is {Kind:ListKind.Radio,Id:"DJ_MIXER"};
         bool random=shuffle??(supports?_link.Current!.Shuffle:Store.Prefs.Shuffle);
-        if(!_link.Connected && !DesktopPlayback)
+        if(!_link.Connected && !CanPlayOnDesktop(start))
         {
             if(!GameIntegrationEnabled)
             {
@@ -368,7 +474,7 @@ public partial class MainWindow
             Mix? effectiveOrigin=origin ?? (ReferenceEquals(collection,_queue) ? _playbackOrigin : null);
             string targetStation=ResolveTargetGameStationFor(dj,effectiveOrigin,out bool singleTrackOnly);
             var ordered=(random && supports
-                ? rows.Skip(i).Concat(rows.Take(i)) : rows.Skip(i)).Where(t=>t.Id>0).DistinctBy(t=>t.Id).Take(100).ToList();
+                ? rows.Skip(i).Concat(rows.Take(i)) : rows.Skip(i)).Where(t=>!t.IsLocal && t.Id>0).DistinctBy(t=>t.Id).Take(100).ToList();
             Run(async()=>{
                 object payload = (singleTrackOnly || ordered.Count==1)
                     ? new{cmd="play",id=start.Id,station=targetStation}
@@ -399,13 +505,16 @@ public partial class MainWindow
         }
         else
         {
-            _queue=rows;_queueIndex=i;StartDesktop(start);
-            if(_queue.Any(t=>!t.IsResolved))Run(()=>PreResolveUpcomingSpotifyQueueAsync(),true);
+            _queue=rows;_queueIndex=i;
+            if(random)CompleteSingleShuffle();
+            StartDesktop(start);
+            if(_queue.Any(t=>!t.IsResolved && !string.IsNullOrEmpty(t.SpotifyUri)))Run(()=>PreResolveUpcomingSpotifyQueueAsync(),true);
         }
     }
     private void SendWhenConnected(List<Track> selection,bool random=false)
     {
         if(!GameIntegrationEnabled || selection.Count==0)return;
+        if(selection.Any(t=>t.IsLocal)){Notify(Loc.T("LocalDesktopOnly"));return;}
         if(NeedsPlaybackConsent){RequestTidalAccess();return;}
         if(Store.InvalidConfig){Notify(Store.Warning??Loc.T("CheckYourSettings"));return;}
         if(Store.RequiresProfile&&!_api.SignedIn){Account();return;}
@@ -431,6 +540,8 @@ public partial class MainWindow
     }
     private void AddToQueue(Track t)
     {
+        if(t.IsLocal){EnqueueLocalSelection([t]);return;}
+        if(LocalOnly)return;
         if(_link.Connected || _awaitingGame!=null)
         {
             if(_queue.Any(x=>x.Id==t.Id)){Notify(Loc.T("TrackAlreadyQueued"));return;}
@@ -442,6 +553,26 @@ public partial class MainWindow
         RefreshTaskbarTransport();
         if(_page==Page.Queue)QueuePage();
         Notify(_link.Connected?Loc.T("AddedToLauncherQueue"):Loc.T("TrackAddedToQueue"));
+    }
+    private void EnqueueLocalSelection(List<Track> songs)
+    {
+        if(GameAudio){Notify(Loc.T("LocalDesktopOnly"));return;}
+        var playable=songs.Where(IsTrackAvailable).ToList();
+        if(playable.Count==0){Notify(Loc.T("LocalTrackMissing"));return;}
+        if(_queue.Count==0 && _playbackOrigin==null && _current!=null && CanPlayOnDesktop(_current) && _current.Id!=playable[0].Id)
+        {_queue.Add(_current);_queueIndex=0;}
+        _queue.AddRange(playable);
+        if((_current==null || !CanPlayOnDesktop(_current)) && _queue[0].IsLocal)
+        {
+            _queueIndex=0;
+            _current=_queue[0];
+            _resumePoint=new ResumePoint(_current.Id,0,_current.Seconds*1000L);
+            NowPlaying(true);
+        }
+        RefreshNowPanel();
+        RefreshTaskbarTransport();
+        if(_page==Page.Queue)QueuePage();
+        Notify(playable.Count==1?Loc.T("TrackAddedToQueue"):Loc.T("Queue")+"  ·  "+Format.Count(_queue.Count));
     }
     private void StopDesktop()
     {
@@ -459,12 +590,14 @@ public partial class MainWindow
         _player.Close();
     }
     private void StartDesktop(Track track)=>OpenDesktop(track,null);
-    private void OpenDesktop(Track track,ResumePoint? resume)
+    private void OpenDesktop(Track track,ResumePoint? resume,int direction=0)
     {
+        if(track.IsLocal && !CanPlayOnDesktop(track)){Notify(Loc.T("LocalDesktopOnly"));return;}
+        if(track.IsLocal && track.Unavailable){Notify(Loc.T("LocalTrackMissing"));return;}
         if(!IsTrackAvailable(track)){Notify(Loc.T(track.SpatialOnly?"DjSpatialOnly":"DjUnavailable"));return;}
-        if(Store.RequiresProfile&&!_api.SignedIn){Account();return;}
+        if(!track.IsLocal && Store.RequiresProfile&&!_api.SignedIn){Account();return;}
         if(!track.IsResolved && !string.IsNullOrEmpty(track.SpotifyUri)){ResolveAndOpenDesktopSpotifyTrack(track,resume);return;}
-        if(!DesktopPlayback){StartFrom(track,_queue,false);return;}
+        if(!CanPlayOnDesktop(track)){StartFrom(track,_queue,false);return;}
         bool preserveSameTrackHydration=_gameHandoffHydrateCts!=null && _current?.Id==track.Id &&
             _queueIndex>=0 && _queueIndex<_queue.Count && _queue[_queueIndex].Id==track.Id;
         CloseDesktopAudio(cancelHandoffHydration:!preserveSameTrackHydration);
@@ -474,6 +607,7 @@ public partial class MainWindow
         if(track.Cover.Length==0 && Store.Tracks.TryGetValue(track.Id,out var enriched) && enriched.Cover.Length>0)
             track=enriched with { AddedAt=track.AddedAt };
         _current=track;
+        UpdateOrder();
         if(track.Cover.Length==0 && track.Id>0)
             Run(()=>EnrichTrackMetadataAsync(track,_profileRevision),true);
         var source=CancellationTokenSource.CreateLinkedTokenSource(Life);
@@ -486,13 +620,17 @@ public partial class MainWindow
         NowPlaying(true);
         Run(async()=>{
             bool IsStale()=>token.IsCancellationRequested || _shutting || api!=_api || _loadingAudio!=source || _link.Connected;
+            bool openingLocal=track.IsLocal;
             try
             {
                 // A stream request must match the selected row even if a different
                 // release happens to have a similar title and artist.
                 long hintDurationMs = Math.Max(track.Seconds * 1000L, resume?.DurationMs ?? 0L);
-                var data=await api.OpenPlayback(track.Id,quality,hintDurationMs,token);
-                if(token.IsCancellationRequested || _link.Connected || _loadingAudio!=source || api!=_api || !DesktopPlayback)
+                var data=track.LocalPath is { Length:>0 } path
+                    ? await Task.Run(()=>PlaybackBuffer.OpenLocal(path,token),token)
+                    : await api.OpenPlayback(track.Id,quality,hintDurationMs,token);
+                openingLocal=false;
+                if(IsStale() || !CanPlayOnDesktop(track))
                 {data.Dispose();return;}
                 double vol=VolumeScale.Sanitize(Store.Prefs.PreviewVolume,.5);
                 Store.Prefs.PreviewVolume=vol;
@@ -502,11 +640,34 @@ public partial class MainWindow
                 }
                 _player.Start(data,vol,resume?.PositionMs??0);
                 _resumePoint=null;
-                Store.Remember(track);RecordShufflePlayed(track);SaveSoon();_offset=0;
-                ShowShelf();
+                if(!track.IsLocal)
+                {
+                    Store.Remember(track);RecordShufflePlayed(track);SaveSoon();_offset=0;
+                    ShowShelf();
+                }
                 if(_page==Page.Queue)QueuePage();
-                if(_playingDjMix && !_refillingDjMix && _queue.Count-_queueIndex<=3)
+                if(!track.IsLocal && _playingDjMix && !_refillingDjMix && _queue.Count-_queueIndex<=3)
                     Run(()=>RefillDjMixQueueAsync(track.Id),true);
+            }
+            catch(Exception error) when(openingLocal && error is not OperationCanceledException)
+            {
+                if(IsStale())return;
+                bool missing=error is FileNotFoundException or DirectoryNotFoundException;
+                Notify(Loc.T(missing?"LocalTrackMissing":"LocalReadFailed"));
+                // A file can disappear between scanning its folder and reaching
+                // its turn. Continue in the requested direction without wrapping
+                // or overriding a subsequent click, pause or change of source.
+                int next=_queueIndex+direction;
+                if(direction!=0 && next>=0 && next<_queue.Count && _queueIndex>=0 && _queueIndex<_queue.Count &&
+                    _queue[_queueIndex].Id==track.Id)
+                {
+                    int revision=_playRevision;
+                    _=Dispatcher.InvokeAsync(()=>
+                    {
+                        if(!_shutting && revision==_playRevision && !_link.Connected &&
+                            next==_queueIndex+direction && next<_queue.Count)Advance(direction);
+                    });
+                }
             }
             catch(PersonalAudioFailure ex)
             {
@@ -628,6 +789,7 @@ public partial class MainWindow
         {
             if(live.RequiresAuth && !live.Authorized){if(!_api.SignedIn)Account();else Notify(_link.Notice);return;}
             if(live.Tuned && live.Id>0){Run(()=>_link.Send(new{cmd=live.Paused?"resume":"pause"},Life));return;}
+            if(live.StationId==LocalStationId){TuneLocalStationInGame();return;}
             if(_current!=null){StartFrom(_current);return;}
         }
         if(_loadingAudio!=null){StopDesktop();NowPlaying(true);return;}
@@ -635,51 +797,68 @@ public partial class MainWindow
         if(!_player.IsPlaying && RemovedFromSource){Advance(1);return;}
         if(_player.Open){Safe(()=>_player.Toggle());NowPlaying(true);return;}
         if(HasResumePoint){OpenDesktop(_current!,_resumePoint);return;}
-        if(_current==null){ExpandPlayer();if(Store.RequiresProfile&&!_api.SignedIn)Account();else SearchBox.Focus();return;}
+        if(_current==null)
+        {
+            ExpandPlayer();
+            if(LocalOnly)
+            {
+                if(_page!=Page.LocalFiles)Navigate(Page.LocalFiles);
+                if(_visibleTracks.Any(IsTrackAvailable))PlayLocalFiles(DesktopShuffle);
+                else FocusTrackSearch();
+            }
+            else if(Store.RequiresProfile&&!_api.SignedIn)Account();
+            else SearchBox.Focus();
+            return;
+        }
         if(_queueIndex>=0 && _queueIndex<_queue.Count && _queue[_queueIndex].Id==_current.Id)StartDesktop(_current);
         else StartFrom(_current);
     }
     private void Advance(int dir)
     {
         if(WaitForQueue(dir))return;
+        if(dir>0 && WaitForQueueTail(automatic:false))return;
         bool wasResolvingSpotify=_resolvingSpotifyAudio!=null;
         int resolvingIndex=_queueIndex;
         NewPlayRequest();
         if(_link.Connected){Run(()=>_link.Send(new{cmd=dir>0?"next":"previous"},Life));return;}
         if(_queue.Count==0){Notify(Loc.T("TheQueueIsEmpty"));return;}
+        if(dir>0)CompleteSingleShuffle();
         // After removal the cursor already points at the preceding row.
         int previousIndex=_queueIndex;
         int anchor=wasResolvingSpotify && resolvingIndex>=0 && resolvingIndex<_queue.Count ? resolvingIndex : _queueIndex;
-        var next=Math.Clamp(anchor+(dir<0 && RemovedFromSource?0:dir),0,_queue.Count-1);
-        if(next==anchor && dir>0)
+        int next=Math.Max(0,anchor+(dir<0 && RemovedFromSource?0:dir));
+        if(dir>0)
+            while(next<_queue.Count && !IsTrackAvailable(_queue[next]))next++;
+        if(next>=_queue.Count)
         {
-            if(DesktopShuffle && _queue.Count>1 && anchor>=0 && anchor<_queue.Count && !RemovedFromSource)
+            if(dir<=0 || !DesktopShuffle || anchor<0 || anchor>=_queue.Count)
+            {Notify(Loc.T("YouveReachedTheEndOfTheQueue"));return;}
+            // If the playing row was removed, anchor is the PREVIOUS row.
+            // Do not skip it or put the removed song back on the new cycle.
+            bool removed=!wasResolvingSpotify && _current!=null && _queue[anchor].Id!=_current.Id;
+            var current=removed?_current!:_queue[anchor];
+            var candidates=_queue.Where(t=>IsTrackAvailable(t) && t.Id!=current.Id).ToList();
+            if(candidates.Count==0)
             {
-                if(_originalOrder.Count==0)_originalOrder=[.._queue];
-                var current=_queue[anchor];
-                var candidates=_queue.Where((t,idx)=>idx!=anchor && IsTrackAvailable(t) && t.Id!=current.Id).ToList();
-                if(candidates.Count==0)candidates=_queue.Where((t,idx)=>idx!=anchor && IsTrackAvailable(t)).ToList();
-                if(candidates.Count>0)
-                {
-                    _queue=[current,..SmartShuffled(candidates,[current],_playbackOrigin)];
-                    _queueIndex=1;
-                    if(_page==Page.Queue)QueuePage();
-                    RefreshNowPanel();
-                    RefreshTaskbarTransport();
-                    var wrappedTrack=_queue[1];
-                    if(!wrappedTrack.IsResolved && !string.IsNullOrEmpty(wrappedTrack.SpotifyUri))
-                        ResolveAndOpenDesktopSpotifyTrack(wrappedTrack,null,dir,0);
-                    else StartDesktop(wrappedTrack);
-                    return;
-                }
+                candidates=_queue.Where((t,idx)=>idx!=anchor && IsTrackAvailable(t)).ToList();
+                if(candidates.Count==0){Notify(Loc.T("YouveReachedTheEndOfTheQueue"));return;}
             }
-            Notify(Loc.T("YouveReachedTheEndOfTheQueue"));return;
+            if(_originalOrder.Count==0)_originalOrder=[.._queue];
+            var cycle=SmartShuffled(candidates,[current],_playbackOrigin);
+            if(!removed)cycle.Insert(0,current);
+            _queue=cycle;
+            next=removed?0:1;
+            previousIndex=next-1;
+            _queueIndex=next;
+            if(_page==Page.Queue)QueuePage();
+            RefreshNowPanel();
+            RefreshTaskbarTransport();
         }
         _queueIndex=next;
         var nextTrack=_queue[next];
         if(!nextTrack.IsResolved && !string.IsNullOrEmpty(nextTrack.SpotifyUri))
             ResolveAndOpenDesktopSpotifyTrack(nextTrack,null,dir,previousIndex);
-        else StartDesktop(nextTrack);
+        else OpenDesktop(nextTrack,null,dir);
     }
     private bool _radioWasConnected;
     private const long GameHandoffTeardownWindowMs = 5000;
@@ -743,6 +922,7 @@ public partial class MainWindow
     private void CancelGameHandoffHydration()
     {
         var pending=_gameHandoffHydrateCts;
+        if(pending!=null && _advanceAfterLoad?.Load==pending)_advanceAfterLoad=null;
         _gameHandoffHydrateCts=null;
         if(pending!=null){try{pending.Cancel();}catch(ObjectDisposedException){}}
     }
@@ -764,14 +944,14 @@ public partial class MainWindow
         _pausedByGameLaunch=false;
     }
 
-    private PcToGameHandoff? CaptureCurrentDesktopHandoff()
+    private PcToGameHandoff? CaptureCurrentDesktopHandoff(bool preserveLocal=false)
     {
-        if(_current is not {} song)return null;
+        if(_current is not { } song || song.IsLocal && !preserveLocal)return null;
         long durMs=_player.Open && _player.Duration>0 ? _player.Duration : _resumePoint?.DurationMs ?? song.Seconds*1000L;
         long posMs=_player.Open ? _player.Position : _resumePoint?.PositionMs ?? 0L;
         if(durMs>0) posMs=Math.Clamp(posMs,0,Math.Max(0,durMs-1));
         else if(posMs<0) posMs=0;
-        string? matchedStation=ResolveStationForMix(_playbackOrigin);
+        string? matchedStation=song.IsLocal ? null : ResolveStationForMix(_playbackOrigin);
         if(matchedStation=="DJ_MIXER") matchedStation=null;
         bool wasDjMix=_playingDjMix || _playbackOrigin is { Kind: ListKind.Radio, Id: "DJ_MIXER" };
         return new PcToGameHandoff(
@@ -838,7 +1018,13 @@ public partial class MainWindow
     {
         FlushPendingSave();
         bool hadActiveDesktop=_player.IsPlaying || _loadingAudio!=null || _resolvingSpotifyAudio!=null;
-        if(_pcToGameHandoff==null && hadActiveDesktop)
+        if(_current?.IsLocal==true && (_player.Open || _loadingAudio!=null || _resumePoint!=null))
+        {
+            // Keep a bookmark for an untuned game. It is never dispatched.
+            _pcToGameHandoff=null;
+            _preservedDesktopBeforeGame=CaptureCurrentDesktopHandoff(preserveLocal:true);
+        }
+        else if(_pcToGameHandoff==null && hadActiveDesktop)
         {
             var snapshot=CaptureCurrentDesktopHandoff();
             if(snapshot!=null)
@@ -991,7 +1177,7 @@ public partial class MainWindow
     private bool TryGetActivePcHandoff(PlayState? live,out DispatchedPcHandoff held)
     {
         held=default!;
-        if(live==null || !_link.HasLivePipe)return false;
+        if(live==null || live.StationId==LocalStationId || !_link.HasLivePipe)return false;
         if(_dispatchedPcHandoff is {} pending)
         {
             if(live.FailedId==pending.TrackId)return false;
@@ -1037,9 +1223,9 @@ public partial class MainWindow
 
     private bool RestorePreservedDesktopAfterUntunedGame()
     {
-        if(_preservedDesktopBeforeGame is not {} preserved || !DesktopPlayback)return false;
+        if(_preservedDesktopBeforeGame is not {} preserved || !CanPlayOnDesktop(preserved.Track))return false;
         _preservedDesktopBeforeGame=null;
-        if(preserved.ProfileRevision!=_profileRevision || preserved.Track.Id<=0)return false;
+        if(preserved.ProfileRevision!=_profileRevision || !preserved.Track.IsLocal && preserved.Track.Id<=0)return false;
         _queue=preserved.Queue.Count>0 ? [..preserved.Queue] : [preserved.Track];
         _originalOrder=preserved.OriginalOrder.Count>0 ? [..preserved.OriginalOrder] : [.._queue];
         _queueIndex=Math.Clamp(preserved.QueueIndex,0,_queue.Count-1);
@@ -1082,8 +1268,15 @@ public partial class MainWindow
     private long _lastPausedGameTickMs;
     internal bool CheckGameHandoffInTest { get; init; }
 
-    private Track BuildGameHandoffTrack(PlayState state)
+    private Track? BuildGameHandoffTrack(PlayState state)
     {
+        if (state.StationId == LocalStationId)
+        {
+            if (state.RequiresAuth && (!state.Authorized || !_api.SignedIn)) return null;
+            var local = IndexedLocalStationTrack(state.Id);
+            return local != null && CanPlayOnDesktop(local) ? local : null;
+        }
+        if (!DesktopPlayback || !_api.SignedIn) return null;
         if (_current is { } cur && cur.Id == state.Id)
         {
             if (cur.Seconds <= 0 && state.DurationMs > 0)
@@ -1121,8 +1314,10 @@ public partial class MainWindow
         };
     }
 
-    private bool MatchesGameQueue(PlayState state)=>state.ManualQueue && state.QueueCount==_queue.Count &&
-        state.QueueIndex>=0 && state.QueueIndex<_queue.Count && _queue[state.QueueIndex].Id==state.Id;
+    private bool MatchesGameQueue(PlayState state)=>
+        (state.StationId==LocalStationId ? !state.Shuffle && !DesktopShuffle && _playbackOrigin?.Id==LocalStationId : state.ManualQueue) &&
+        state.QueueCount==_queue.Count && state.QueueIndex>=0 && state.QueueIndex<_queue.Count &&
+        MatchesLiveTrack(state,_queue[state.QueueIndex]);
 
     private Mix? ResolveHydratedStationMix(string stationId, out bool incomplete)
     {
@@ -1186,12 +1381,13 @@ public partial class MainWindow
         return null;
     }
 
-    private void ApplyStationQueue(ref Track song, Mix stationMix)
+    private void ApplyStationQueue(ref Track song, Mix stationMix, int preferredIndex = -1)
     {
         var currentSong = song;
         long songId = currentSong.Id;
         var rows = stationMix.Tracks.Where(IsTrackAvailable).ToList();
-        int idx = rows.FindIndex(t => t.Id == songId);
+        int idx = preferredIndex >= 0 && preferredIndex < rows.Count && rows[preferredIndex].Id == songId
+            ? preferredIndex : rows.FindIndex(t => t.Id == songId);
         if (idx < 0)
         {
             rows.Insert(0, currentSong);
@@ -1217,6 +1413,13 @@ public partial class MainWindow
 
     private bool AlignQueueForGameHandoff(ref Track song, PlayState state)
     {
+        if (state.StationId == LocalStationId)
+        {
+            // Rebuild from the ordered device index only when control returns
+            // to the desktop. Native shuffle never transfers a queue over IPC.
+            ApplyStationQueue(ref song, LocalStationMix(), state.QueueIndex);
+            return false;
+        }
         var currentSong = song;
         long songId = currentSong.Id;
         if (MatchesGameQueue(state) && _queue.Count > 1)
@@ -1345,7 +1548,7 @@ public partial class MainWindow
     {
         CancelGameHandoffHydration();
         if (_shutting || _link.Connected || !DesktopPlayback || !_api.SignedIn) return;
-        if (string.IsNullOrEmpty(stationId)) return;
+        if (song.IsLocal || stationId == LocalStationId || string.IsNullOrEmpty(stationId)) return;
         if (string.Equals(stationId, "DJ_MIXER", StringComparison.Ordinal))
         {
             if (_playingDjMix && !_refillingDjMix && _api.CanSearchCatalog)
@@ -1369,6 +1572,7 @@ public partial class MainWindow
         CancellationTokenSource cts)
     {
         var token = cts.Token;
+        bool loaded = false;
         bool StillValid() =>
             !_shutting && !token.IsCancellationRequested && !_link.Connected && !_gameDetected &&
             !_pausedByGameLaunch && _awaitingGame == null && _playRequest == null &&
@@ -1465,6 +1669,7 @@ public partial class MainWindow
             SetPlaybackOrigin(null, djMix: false);
             CacheMix(fetched);
             SetPlaybackOrigin(fetched, djMix: false);
+            loaded = true;
             RefreshTaskbarTransport();
             RefreshNowPanel();
             if (_page == Page.Queue) QueuePage();
@@ -1472,7 +1677,12 @@ public partial class MainWindow
         catch (Exception) { }
         finally
         {
-            if (ReferenceEquals(_gameHandoffHydrateCts, cts)) _gameHandoffHydrateCts = null;
+            if (ReferenceEquals(_gameHandoffHydrateCts, cts))
+            {
+                _gameHandoffHydrateCts = null;
+                TryDeferredAdvance(cts,finished:true,interrupted:!loaded);
+                RefreshTaskbarTransport();
+            }
             cts.Dispose();
         }
     }
@@ -1491,9 +1701,9 @@ public partial class MainWindow
             (!lastPaused.RequiresAuth || lastPaused.Authorized))
         {
             source = lastPaused;
-            rawPos = lastPaused.PositionMs > 0 || pending.Paused?.Id != lastPaused.Id
+            rawPos = lastPaused.PositionMs > 0 || pending.Paused is not { } previous || !SameGameRecording(previous, lastPaused)
                 ? lastPaused.PositionMs
-                : pending.Paused.PositionMs;
+                : previous.PositionMs;
         }
         else if (pending.Paused is { Tuned: true, Paused: true, Id: > 0 } recentPaused &&
                  (!recentPaused.RequiresAuth || recentPaused.Authorized) &&
@@ -1513,7 +1723,7 @@ public partial class MainWindow
                 rawPos = active.PositionMs + Math.Clamp(gapMs, 0, 2000);
             }
         }
-        if (source == null || _current?.Id != source.Id) return false;
+        if (source == null || !MatchesLiveTrack(source, _current)) return false;
         durationMs = source.DurationMs > 0 ? source.DurationMs : (_current?.Seconds ?? 0) * 1000L;
         positionMs = ComputeGameToPcPositionMs(rawPos, durationMs);
         return true;
@@ -1521,16 +1731,14 @@ public partial class MainWindow
 
     private bool TryHandoffFromGame(GameHandoff pending)
     {
-        if (!DesktopPlayback || !_api.SignedIn) return false;
-
         // Case 1: User explicitly paused in-game -> preserve exact position as a resume point without auto-playing.
         PlayState? paused = null;
         if (pending.Last is { Tuned: true, Paused: true, Id: > 0 } lastPaused &&
             (!lastPaused.RequiresAuth || lastPaused.Authorized))
         {
             paused = lastPaused.PositionMs == 0 &&
-                     pending.Paused is { Id: var pid, PositionMs: > 0 } savedPaused &&
-                     pid == lastPaused.Id
+                     pending.Paused is { PositionMs: > 0 } savedPaused &&
+                     SameGameRecording(savedPaused, lastPaused)
                 ? lastPaused with { PositionMs = savedPaused.PositionMs, DurationMs = lastPaused.DurationMs > 0 ? lastPaused.DurationMs : savedPaused.DurationMs }
                 : lastPaused;
         }
@@ -1544,8 +1752,7 @@ public partial class MainWindow
 
         if (paused != null)
         {
-            var song = BuildGameHandoffTrack(paused);
-            if (!IsTrackAvailable(song)) return false;
+            if (BuildGameHandoffTrack(paused) is not { } song || !IsTrackAvailable(song)) return false;
             bool needsHydration = AlignQueueForGameHandoff(ref song, paused);
             long durMs = paused.DurationMs > 0 ? paused.DurationMs : song.Seconds * 1000L;
             long posMs = ComputeGameToPcPositionMs(paused.PositionMs, durMs);
@@ -1565,8 +1772,7 @@ public partial class MainWindow
             (!active.RequiresAuth || active.Authorized) &&
             (ReferenceEquals(pending.Last, active) || disconnectGapMs <= GameHandoffTeardownWindowMs))
         {
-            var song = BuildGameHandoffTrack(active);
-            if (!IsTrackAvailable(song)) return false;
+            if (BuildGameHandoffTrack(active) is not { } song || !IsTrackAvailable(song)) return false;
             bool needsHydration = AlignQueueForGameHandoff(ref song, active);
             long durMs = active.DurationMs > 0 ? active.DurationMs : song.Seconds * 1000L;
             long elapsed = Math.Clamp(disconnectGapMs, 0, 2000);
@@ -1637,6 +1843,14 @@ public partial class MainWindow
         }
         StopFollowingPlaylist();
         if(_player.Open||_loadingAudio!=null||_resolvingSpotifyAudio!=null||_resumePoint!=null)SuspendDesktopAudioForGame();
+        if(state.StationId==LocalStationId && state.Tuned)
+        {
+            // The native station owns transport. Do not retry a pending catalog
+            // handoff over it, even when both tracks have the same numeric ID.
+            CancelPcHandoffDispatch();
+            _pcToGameHandoff=null;
+            _dispatchedPcHandoff=null;
+        }
         if(_awaitingGame!=null && _queue.Count>0 && (!state.RequiresAuth || state.Authorized))
         {
             CancelPcHandoffDispatch();
@@ -1661,8 +1875,8 @@ public partial class MainWindow
                 _lastPausedGameTickMs=0;
                 bool suspiciousZeroReset=
                     state.PositionMs==0 &&
-                    _lastAudibleGameState is { Id: var prevId, PositionMs: > 0 } &&
-                    prevId==state.Id &&
+                    _lastAudibleGameState is { PositionMs: > 0 } previous &&
+                    SameGameRecording(previous,state) &&
                     (state.Buffering || state.PendingId!=0 || nowTick-_lastAudibleGameTickMs<=GameHandoffTeardownWindowMs);
                 if(!suspiciousZeroReset)
                 {
@@ -1674,15 +1888,15 @@ public partial class MainWindow
             {
                 bool suspiciousPausedZero=
                     state.PositionMs==0 &&
-                    _lastPausedGameState is { Id: var prevPausedId, PositionMs: > 0 } &&
-                    prevPausedId==state.Id &&
+                    _lastPausedGameState is { PositionMs: > 0 } previousPause &&
+                    SameGameRecording(previousPause,state) &&
                     nowTick-_lastPausedGameTickMs<=GameHandoffTeardownWindowMs;
                 if(!suspiciousPausedZero)
                 {
                     PlayState pausedSnapshot=
                         state.PositionMs==0 &&
-                        _lastAudibleGameState is { Id: var prevAudId, PositionMs: > 0 } prevAud &&
-                        prevAudId==state.Id
+                        _lastAudibleGameState is { PositionMs: > 0 } prevAud &&
+                        SameGameRecording(prevAud,state)
                             ? state with { PositionMs=prevAud.PositionMs, DurationMs=state.DurationMs>0?state.DurationMs:prevAud.DurationMs }
                             : state;
                     _lastPausedGameState=pausedSnapshot;
@@ -1706,8 +1920,32 @@ public partial class MainWindow
         {
             _liveStation=state.StationId;
             _liveId=0;
+            if(_liveStation==LocalStationId)
+            {
+                ClearAudioNote();
+                EnsureLocalIndex();
+            }
         }
-        if(holdingPcHandoff)
+        if(state.StationId==LocalStationId)
+        {
+            // Never fabricate a catalog Track from the file's positive native
+            // identifier. A later poll can resolve it once the index has loaded.
+            if(state.RequiresAuth && (!state.Authorized || !_api.SignedIn))
+            {_liveId=0;_current=null;}
+            else if(state.Id==0)
+            {
+                _liveId=0;
+                // Keep the last local row through teardown for the pending clock.
+                if(_current?.IsLocal!=true)_current=null;
+            }
+            else if(state.Id!=_liveId || !MatchesLiveTrack(state,_current))
+            {
+                _current=IndexedLocalStationTrack(state.Id);
+                _liveId=_current==null ? 0 : state.Id;
+                _offset=0;
+            }
+        }
+        else if(holdingPcHandoff)
         {
             if(_current?.Id!=activePcHandoff.Track.Id)_current=activePcHandoff.Track;
             _liveId=0;
@@ -1737,7 +1975,8 @@ public partial class MainWindow
             if(_lastFail>0)
             {
                 ClearAudioNote();
-                Run(()=>ReportGameAudioIssue(state.FailedId));
+                if(state.StationId==LocalStationId)Notify(Loc.T("LocalReadFailed"));
+                else Run(()=>ReportGameAudioIssue(state.FailedId));
             }
             else ++_audioRevision;
         }

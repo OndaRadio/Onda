@@ -40,12 +40,13 @@ public partial class MainWindow
     private string _term="";
     private List<Track> _searchTracks=[];
     private int _searchPage;
-    private Grid Screen(string title,string? sub=null,FrameworkElement? actions=null)
+    private Grid Screen(string title,string? sub=null,FrameworkElement? actions=null,TextBlock? liveSubtitle=null)
     {
         var g=GridOf("*","auto *");
         var top=GridOf("* auto","auto auto").Spaced(0,0,0,14).Put(g);
         var heading=V(Text(title,26,"Text",750).Tip(title));
-        if(!string.IsNullOrEmpty(sub))
+        if(liveSubtitle!=null)liveSubtitle.Spaced(0,4,16).Put(heading);
+        else if(!string.IsNullOrEmpty(sub))
         {
             var subtitle=Paragraph(sub,12.5,"Muted").Spaced(0,4,16).Put(heading);
             if(_page==Page.Queue)_queueLabel=subtitle;
@@ -56,7 +57,7 @@ public partial class MainWindow
             // Measure the translated controls independently of the current pane
             // width. Moving them to row two must not affect the breakpoint.
             actions.Measure(new Size(double.PositiveInfinity,double.PositiveInfinity));
-            double minimum=actions.DesiredSize.Width+(sub==null?220:300);
+            double minimum=actions.DesiredSize.Width+(sub==null && liveSubtitle==null?220:300);
             actions.Put(top,1);
             var margin=actions.Margin;
             void Fit(double width)
@@ -75,7 +76,7 @@ public partial class MainWindow
         OtherView.Content=g;
         return g;
     }
-    private static UIElement Empty(string title,string caption,string symbol,Button? button=null)
+    private static UIElement Empty(string title,string caption,string symbol,FrameworkElement? button=null)
     {
         var p=V(Icon(symbol,34,"Muted"),Text(title,19,"Text",650).Spaced(0,15,0,6),Paragraph(caption,13.5));
         p.Children[1].SetValue(FrameworkElement.HorizontalAlignmentProperty,HorizontalAlignment.Center);
@@ -90,7 +91,8 @@ public partial class MainWindow
         empty??=Loc.T("NoTracksToShow");
         var oldIndex=keep?_trackList?.SelectedIndex??-1:-1;
         _highlighted=_current?.Id;
-        _visibleTracks=items.Where(IsTrackAvailable).ToList();
+        // Missing files remain selectable so they can be located or removed.
+        _visibleTracks=_page==Page.LocalFiles ? [..items] : items.Where(IsTrackAvailable).ToList();
         items=_visibleTracks;
         if(host is Grid grid) foreach(var existing in grid.Children.OfType<FrameworkElement>().Where(x=>Grid.GetRow(x)==row).ToArray())grid.Children.Remove(existing);
         if(items.Count==0)
@@ -98,8 +100,9 @@ public partial class MainWindow
             _trackList=null;
             var action=resort!=null && _playlistFilter is { Text.Length: >0 } filter
                 ? ActionButton(Loc.T("ClearSearch"),()=>{filter.Clear();filter.Focus();},"x")
+                : LocalOnly ? ActionButton(Loc.T("LocalFiles"),()=>Navigate(Page.LocalFiles),"file-music")
                 : ActionButton(Loc.T("Search"),()=>SearchBox.Focus(),"search");
-            Empty(empty,Loc.T("SearchForATitleArtistOrAlbum"),"music",action).Put(host,0,row);
+            Empty(empty,Loc.T(LocalOnly && _page==Page.Queue?"LocalDropHint":"SearchForATitleArtistOrAlbum"),"music",action).Put(host,0,row);
             return;
         }
         bool dj=_page==Page.Playlist && _activeList is {Id:"DJ_MIXER",Kind:ListKind.Radio};
@@ -152,7 +155,7 @@ public partial class MainWindow
     }
     internal void FromList(Track t)
     {
-        if(_page==Page.Queue && DesktopPlayback)
+        if(_page==Page.Queue && CanPlayOnDesktop(t))
         {
             int index=_queue.FindIndex(row=>ReferenceEquals(row,t));
             if(index<0)index=_queue.FindIndex(row=>row.Id==t.Id);
@@ -160,6 +163,17 @@ public partial class MainWindow
             return;
         }
         StartFrom(t,_visibleTracks);
+    }
+    private void FocusTrackSearch()
+    {
+        if(!LocalOnly){SearchBox.Focus();SearchBox.SelectAll();return;}
+        if(_page!=Page.LocalFiles)Navigate(Page.LocalFiles);
+        Dispatcher.InvokeAsync(()=>
+        {
+            if(_shutting || !LocalOnly || _page!=Page.LocalFiles || Overlay.IsVisible)return;
+            if(_playlistFilter is {} filter){filter.Focus();filter.SelectAll();}
+            else OtherView.MoveFocus(new TraversalRequest(FocusNavigationDirection.First));
+        },System.Windows.Threading.DispatcherPriority.Loaded);
     }
     private void FocusSearch(object s,MouseButtonEventArgs e){SearchBox.Focus();e.Handled=true;}
     private void ClearClick(object s,RoutedEventArgs e){SearchBox.Clear();SearchBox.Focus();}
@@ -176,7 +190,7 @@ public partial class MainWindow
     private void SearchBlurred(object s,KeyboardFocusChangedEventArgs e)=>SearchBorder.BorderBrush=BrushFor("Line");
     private void SearchEdited(object s,TextChangedEventArgs e)
     {
-        if(!_ready)return;
+        if(!_ready || LocalOnly)return;
         bool blank=SearchBox.Text.Length==0;
         Placeholder.Visibility=SearchHint.Visibility=blank?Visibility.Visible:Visibility.Collapsed;
         UpdateSearchHint();
@@ -461,7 +475,8 @@ public partial class MainWindow
     {
         _activeList=null;
         var buttons=new WrapPanel{ItemHeight=42,VerticalAlignment=VerticalAlignment.Center};
-        PlaylistPill(Loc.T("Clear"),()=>{NewPlayRequest();ClearPlaybackQueue();QueuePage();NowPlaying(true);if(GameIntegrationEnabled && _link.Connected)Notify(Loc.T("QueueCleared"));},"trash-2").Put(buttons);
+        if(!LocalOnly || _queue.Count>0)
+            PlaylistPill(Loc.T("Clear"),()=>{NewPlayRequest();ClearPlaybackQueue();QueuePage();NowPlaying(true);if(GameIntegrationEnabled && _link.Connected)Notify(Loc.T("QueueCleared"));},"trash-2").Put(buttons);
         if(GameIntegrationEnabled && _link.Current is { StationId: "DJ_MIXER", ManualQueue: true })
             PlaylistPill(Loc.T("BackToMix"),StationCommand(ClearGameQueue),"radio").Spaced(9).Put(buttons);
         if(GameIntegrationEnabled && _awaitingGame!=null)PlaylistPill(Loc.T("CancelTransfer"),StationCommand(TogglePlayback),"x",true).Spaced(9).Put(buttons);
@@ -470,7 +485,7 @@ public partial class MainWindow
             if(_queue.Count==0)return;
             // Playing the current queue must preserve the playlist order,
             // shuffle state and any pages still arriving in the background.
-            if(DesktopPlayback)FromList(_queue[0]);
+            if(CanPlayOnDesktop(_queue[0]))FromList(_queue[0]);
             else StartFrom(_queue[0],_queue,false);
         },"play",true).Spaced(9).Put(buttons);
         var g=Screen(Loc.T("PlaybackQueue"),QueueInfo(),buttons);
@@ -538,6 +553,7 @@ public partial class MainWindow
 
     private void ShowPlaylist(Mix list,bool refresh,bool autoPlay,bool forceRefresh=false)
     {
+        if(LocalOnly)return;
         if(list.Kind is ListKind.SpotifyFavorites or ListKind.SpotifyPlaylist)
         {
             ShowSpotifyPlaylist(list,refresh,autoPlay,forceRefresh);
@@ -757,6 +773,8 @@ public partial class MainWindow
             {
                 if(_waitingForFirstPage==request)_waitingForFirstPage=null;
                 if(_readingPlaylist==request)_readingPlaylist=null;
+                if(_advanceAfterLoad?.Load==request)
+                    TryDeferredAdvance(request,finished:true,interrupted:true);
                 if(_viewTask!=request)
                 {
                     if(_followingPlaylist?.Source==request)_followingPlaylist=null;

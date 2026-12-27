@@ -15,6 +15,7 @@ public partial class MainWindow
     // A public playlist can have the same title as an old favorites mirror.
     // Localize only the reserved source or an account-verified radio copy.
     private string StationLabel(string id,string title) =>
+        id==LocalStationId ? LocalStationName :
         id=="favorites" || (string.Equals(title,Mix.FavoritesMirrorTitle,StringComparison.OrdinalIgnoreCase) &&
             FindMirroredMixerPlaylistId("favorites")==id) ? Loc.T("TidalFavorites") :
         id==SpotifyFavoritesId || (string.Equals(title,SpotifyFavoritesMirrorTitle,StringComparison.OrdinalIgnoreCase) &&
@@ -25,6 +26,7 @@ public partial class MainWindow
         ListKind.Personal when mix.Id=="favorites" => Loc.T("TidalFavorites"),
         ListKind.SpotifyFavorites => Loc.T("SpotifyFavorites"),
         ListKind.Radio when mix.Id=="DJ_MIXER" => RecommendationTitle,
+        ListKind.Local when mix.Id==LocalStationId => LocalStationName,
         ListKind.Mixer => StationLabel(mix.Id,mix.Title),
         _ => mix.Title
     };
@@ -43,6 +45,7 @@ public partial class MainWindow
     private string StationTitle(string id)
     {
         if(id=="DJ_MIXER")return Store.MainStation;
+        if(id==LocalStationId)return LocalStationName;
         if(_stationData.TryGetValue(id,out var m))return PlaylistLabel(m);
         if(id=="favorites")return Loc.T("TidalFavorites");
         if(id==SpotifyFavoritesId)return Loc.T("SpotifyFavorites");
@@ -165,13 +168,15 @@ public partial class MainWindow
         MixHeader.VerticalAlignment=VerticalAlignment.Top;
         MixHeader.Margin=new Thickness(0,-4,0,0);
     }
+    private Mix? StationDisplayMix(string id)=>id==LocalStationId ? LocalStationMix() : _stationData.GetValueOrDefault(id);
+    private int StationDisplayCount(Mix mix)=>mix.Id==LocalStationId ? mix.Tracks.Count : DisplayTrackCount(mix);
     private string? _stationsRenderKey;
     private bool _lastRenderedCanFavorite;
     private void ShowStations()
     {
         if(!_ready)return;
         RefreshSidebar();
-        if(!GameIntegrationEnabled)
+        if(!GameIntegrationEnabled || LocalOnly)
         {
             // A mode change can happen on another page, without a Home resize.
             StationPane.Visibility=HeroClearQueue.Visibility=Visibility.Collapsed;
@@ -185,6 +190,7 @@ public partial class MainWindow
         }
         HeroClearQueue.ToolTip=Loc.F("ReturnToTheDjMixerDynamicMix",Store.MainStation);
         var ids=Store.Stations.Select(s=>s.Id).Prepend("DJ_MIXER").ToList();
+        if(ids.Any(id=>id==LocalStationId))EnsureLocalIndex();
         string active=_link.Current is {Tuned:true,StationId.Length:>0} st?st.StationId:Store.LastStation;
         _stationKey=active;
         bool tuned=_link.Current is {Tuned:true};
@@ -199,11 +205,11 @@ public partial class MainWindow
         {
             string key=ids[i];
             bool dj=key=="DJ_MIXER";
-            Mix? mix=_stationData.GetValueOrDefault(key);
-            string detail=dj?Loc.T("DynamicMix"):mix!=null ? Format.Count(DisplayTrackCount(mix)):Store.IsPersonal?"TIDAL":"ONDA";
+            Mix? mix=StationDisplayMix(key);
+            string detail=dj?Loc.T("DynamicMix"):mix!=null ? Format.Count(StationDisplayCount(mix)):Store.IsPersonal?"TIDAL":"ONDA";
             string title=StationTitle(key);
             sb.Append('\n').Append(key).Append('|').Append(title).Append('|').Append(detail);
-            if(!dj && mix!=null)
+            if(!dj && key!=LocalStationId && mix!=null)
             {
                 sb.Append('|').Append(Format.CoverKey(mix.Cover));
                 int shownCovers=0;
@@ -228,7 +234,7 @@ public partial class MainWindow
         {
             string key=ids[i];
             bool dj=key=="DJ_MIXER";bool selected=active==key;
-            Mix? mix=_stationData.GetValueOrDefault(key);
+            Mix? mix=StationDisplayMix(key);
             var row=GridOf("* 34").Put(StationRows,0,i);
             var interior=GridOf("46 * auto");
             if(dj)
@@ -241,7 +247,7 @@ public partial class MainWindow
                 var art=MixArt(mix,40);
                 art.HorizontalAlignment=HorizontalAlignment.Left;art.VerticalAlignment=VerticalAlignment.Center;art.Put(interior);
             }
-            var detail=dj?Loc.T("DynamicMix"):mix!=null ? Format.Count(DisplayTrackCount(mix)):Store.IsPersonal?"TIDAL":"ONDA";
+            var detail=dj?Loc.T("DynamicMix"):mix!=null ? Format.Count(StationDisplayCount(mix)):Store.IsPersonal?"TIDAL":"ONDA";
             var title=StationTitle(key);
             var name=Text(title,14,"Text",600);
             var info=V(name,Text(detail,12.5,"Muted",450).Spaced(0,2));info.VerticalAlignment=VerticalAlignment.Center;
@@ -268,6 +274,7 @@ public partial class MainWindow
     }
     private static FrameworkElement MixArt(Mix? mix,double size)
     {
+        if(mix?.Id==LocalStationId)return Card(Icon("file-music",size*.5,"Signal"),2,"Input").SizeTo(size,size);
         string explicitCover=Format.CoverKey(mix?.Cover);
         string[] ids=(mix?.Covers??[]).Concat(mix?.Tracks.Take(24).Select(t=>t.Cover)??[])
             .Where(s=>Format.CoverKey(s)!="").Select(Format.CoverKey).Distinct(StringComparer.OrdinalIgnoreCase).Take(4).ToArray();
@@ -287,6 +294,7 @@ public partial class MainWindow
     private void OpenStation(string key)
     {
         if(!GameIntegrationEnabled)return;
+        if(key==LocalStationId){Navigate(Page.LocalFiles);return;}
         if(key=="DJ_MIXER")
         {
             OpenRecommendations();
@@ -323,7 +331,7 @@ public partial class MainWindow
     private CancellationTokenSource? _mixRequest;
     private Task _mixTask=Task.CompletedTask;
     private bool _djMixFailed;
-    private bool CanRecommend=>_api.CanSearchCatalog && !Store.InvalidConfig && (!Store.RequiresProfile || _api.SignedIn);
+    private bool CanRecommend=>!LocalOnly && _api.CanSearchCatalog && !Store.InvalidConfig && (!Store.RequiresProfile || _api.SignedIn);
     private int ChangeProfile(bool clearTidalCache=false)
     {
         EndSidebarDrag();
@@ -547,7 +555,7 @@ public partial class MainWindow
         bool transferring=GameIntegrationEnabled && _awaitingGame!=null;
         bool liveLoading=live is {Tuned:true,Id:0};
         var song=liveLoading ? null : _current;
-        var online=live is {Tuned:true,Id:>0} && live.Id==song?.Id && (!live.RequiresAuth || live.Authorized && _api.SignedIn);
+        var online=live is {Tuned:true,Id:>0} && MatchesLiveTrack(live,song) && (!live.RequiresAuth || live.Authorized && _api.SignedIn);
         var desktopOpen=live==null && _loadingAudio==null && _resolvingSpotifyAudio==null && desktopQuality!=null && song!=null;
         bool pausedAtBookmark=HasResumePoint && _loadingAudio==null && _resolvingSpotifyAudio==null;
         var waiting=_loadingAudio!=null || _resolvingSpotifyAudio!=null || live is {Buffering:true};
@@ -561,7 +569,9 @@ public partial class MainWindow
             song==null?"ONDA":declined?Loc.T("PlaybackFailed"):
             Store.History.Any(t=>t.Id==song.Id)?Loc.T("LastPlayed"):GameIntegrationEnabled?Loc.T("FromTheRadioState"):Loc.T("Ready").ToUpper(Loc.Culture);
         if(_audioSummary!=null && _audioSummary.Text!=AudioSummary)_audioSummary.Text=AudioSummary;
-        var station=live?.Station is {Length:>0} current ? StationLabel(live.StationId,current) :
+        var station=live?.StationId==LocalStationId ? LocalStationName :
+            live?.Station is {Length:>0} current ? StationLabel(live.StationId,current) :
+            song?.IsLocal==true ? Loc.T("LocalFiles") :
             TidalLinked && SpotifyLinked ? "TIDAL · Spotify · ONDA" :
             TidalLinked ? "TIDAL · ONDA" :
             SpotifyLinked ? "Spotify · ONDA" :
@@ -571,6 +581,7 @@ public partial class MainWindow
         if(force||_playedKey!=infoKey)
         {
             _playedKey=infoKey;
+            if(LocalOnly && !_mini && (NowToggle.Visibility==Visibility.Visible)!=(song?.IsLocal==true))SetZoom();
             HighlightPlaying();
             HeroStatus.Text=status;HeroStatusIcon.Content=Icon(listening?"audio-lines":waiting?"loader":GameIntegrationEnabled?"radio":"headphones",17,listening?"Signal":"Muted");
             HeroStation.Text=station.Length>0?" /   "+station:"";
@@ -584,7 +595,7 @@ public partial class MainWindow
             FooterCover.Cover=song?.Cover??"";
             if(_mini)MiniCover.Cover=song?.Cover??"";
             string fallback=liveLoading && station.Length>0?station:"ONDA";
-            string? hint=live is {Tuned:false}?Loc.T("TuneStationHint"):(_loadingAudio!=null || _resolvingSpotifyAudio!=null)?Loc.T("StartingStream"):
+            string? hint=live is {Tuned:false}?Loc.T("TuneStationHint"):(_loadingAudio!=null || _resolvingSpotifyAudio!=null)?Loc.T(song?.IsLocal==true?"LoadingTrack":"StartingStream"):
                 liveLoading?Loc.T("LoadingTrack"):null;
             MetadataLinks.Title(FooterTitle,song,fallback,ShowCurrentTrack);
             MetadataLinks.Title(MiniTitle,song,fallback,ShowCurrentTrack);
@@ -611,6 +622,12 @@ public partial class MainWindow
             FitHeading();
             RefreshSidebar();
             AddTrackButton.IsEnabled=HeroHeart.IsEnabled=FooterHeart.IsEnabled=HeroMore.IsEnabled=song!=null;
+            bool localAction=LocalOnly || song?.IsLocal==true;
+            AddTrackButton.Visibility=LocalOnly && song==null?Visibility.Collapsed:Visibility.Visible;
+            AddTrackButton.Content=Icon(localAction?"list-plus":"plus",19,"#C0C0C0");
+            var addLabel=Loc.T(localAction?"LocalAddToQueue":"AddToPlaylist");
+            AddTrackButton.Tip(addLabel);
+            AutomationProperties.SetName(AddTrackButton,addLabel);
             Progress.IsHitTestVisible=CanScrubDesktop;
             Progress.Focusable=Progress.IsHitTestVisible;
             Progress.Cursor=Progress.IsHitTestVisible?Cursors.Hand:Cursors.Arrow;

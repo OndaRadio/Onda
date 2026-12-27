@@ -92,13 +92,13 @@ internal sealed class RadioLink : IDisposable
     public event Action<string>? Unavailable;
 
     private static readonly HashSet<string> Hosts = new(StringComparer.OrdinalIgnoreCase)
-        { "larp", "darner", "vodka", "tequila", "victory", "xcl", "foxhound", "kelvaroq", "game_scarlett_master" };
+        { "larp", "darner", "vodka", "vodka-avx1", "vodka-continued", "tequila", "victory", "victory-suspect", "suspect", "xcl", "foxhound", "kelvaroq", "coroq-engine", "game_scarlett_master" };
 
     private static readonly HashSet<string> SelfToolNames = new(StringComparer.OrdinalIgnoreCase)
         { "onda", "radiomixer", "radioinjector" };
 
     private static readonly HashSet<string> NonGameLauncherNames = new(StringComparer.OrdinalIgnoreCase)
-        { "tequila-launcher", "vodka-launcher", "larp-launcher", "onda", "radiomixer", "radioinjector" };
+        { "tequila-launcher", "vodka-launcher", "vodka-setup", "vodka-continued-launcher", "vodka-continued-setup", "meshemu-conv", "larp-launcher", "victory-suspect-launcher", "coroq", "coroq-desktop", "coroq-cli", "coroq-watch", "coroqsetup", "onda", "radiomixer", "radioinjector" };
 
     internal static readonly string ExpectedPluginSha256 =
         typeof(RadioLink).Assembly
@@ -408,7 +408,10 @@ internal sealed class RadioLink : IDisposable
                moduleName.StartsWith("larp-image-", StringComparison.OrdinalIgnoreCase) ||
                moduleName.StartsWith("darner-image-", StringComparison.OrdinalIgnoreCase) ||
                moduleName.StartsWith("vodka-image-", StringComparison.OrdinalIgnoreCase) ||
-               moduleName.StartsWith("tequila-image-", StringComparison.OrdinalIgnoreCase);
+               moduleName.StartsWith("tequila-image-", StringComparison.OrdinalIgnoreCase) ||
+               moduleName.StartsWith("suspect-image-", StringComparison.OrdinalIgnoreCase) ||
+               moduleName.StartsWith("bogdy-image-", StringComparison.OrdinalIgnoreCase) ||
+               moduleName.StartsWith("coroq-image-", StringComparison.OrdinalIgnoreCase);
     }
 
     internal static bool InspectPe64GuestImage(
@@ -951,7 +954,7 @@ internal sealed class RadioLink : IDisposable
         }
     }
 
-    public async Task Poll(MixerApi api, CancellationToken lifetime)
+    public async Task Poll(MixerApi api, CancellationToken lifetime, bool deviceOnly = false)
     {
         if (_disposed || DateTimeOffset.UtcNow < _nextAttempt || !await _io.WaitAsync(0, lifetime)) return;
         try
@@ -976,6 +979,17 @@ internal sealed class RadioLink : IDisposable
             }
             var state = await Exchange(new { cmd = "state" }, lifetime);
             lifetime.ThrowIfCancellationRequested();
+            // Mode changes take effect at the next game start. A device-only
+            // session never requests or transfers a streaming grant.
+            if (state.DeviceOnly != deviceOnly || deviceOnly &&
+                (state.StationId != Workspace.LocalStationId || state.RequiresAuth || state.Authorized))
+            {
+                Disconnect();
+                var message = Loc.T("RestartWithPlugin");
+                if (Notice != message) Unavailable?.Invoke(message);
+                Notice = message;
+                return;
+            }
             Notice = "";
             if (state.RequiresAuth)
             {
@@ -1012,21 +1026,40 @@ internal sealed class RadioLink : IDisposable
         finally { _io.Release(); }
     }
 
-    public async Task Send(object command, CancellationToken ct)
+    public Task Send(object command, CancellationToken ct) => SendOnce(command, ct, false);
+
+    // The launcher can finish committing a new song a moment before the
+    // audio worker sees it. Only retry this specific response. A newer
+    // selection must win, and the pipe stays free for state polls and pause.
+    internal async Task<bool> SendLocalSelection(object command, CancellationToken ct, Func<bool> current)
+    {
+        for (int attempt = 0; current(); ++attempt)
+        {
+            if (await SendOnce(command, ct, attempt < 4)) return true;
+            await Task.Delay(250 + attempt * 100, ct);
+        }
+        return false;
+    }
+
+    private async Task<bool> SendOnce(object command, CancellationToken ct, bool retryLocal)
     {
         if (!Connected || _disposed) throw new HumanError(Loc.T("InGameRadioDisconnected"));
         await _io.WaitAsync(ct);
         try
         {
             var state = await Exchange(command, ct);
+            if (!state.Ok && retryLocal && state.Error == "local_pending") return false;
             if (!state.Ok) throw new HumanError(state.Error switch
             {
+                "local_pending" => Loc.T("LocalTrackMissing"),
+                "local_restart" => Loc.T("RestartForStations"),
                 "authorization_required" => Loc.T("SignInToControlRadio"),
                 "slow_down" => Loc.T("WaitForTrackChange"),
                 "station_offline" => Loc.T("TuneInToStation"),
                 _ => Loc.T("PluginRejectedCommand")
             });
             Current = state; Updated?.Invoke(state);
+            return true;
         }
         catch (Exception ex) when (ex is IOException or OperationCanceledException or JsonException or ObjectDisposedException)
         { Disconnect(); throw new HumanError(Loc.T("GameConnectionLost")); }

@@ -23,7 +23,10 @@ internal static class DiscordActivity
     internal static byte[] Frame(DiscordTrack? track, DateTimeOffset now)
     {
         object? activity = null;
-        if (track is { Id: > 0, DurationSeconds: > 0, PositionSeconds: >= 0 } &&
+        // Keep the signed ID only for change detection. Local files use the
+        // negative even namespace, distinct from unresolved provider tracks.
+        if (track is { DurationSeconds: > 0, PositionSeconds: >= 0 } &&
+            (track.Id > 0 || Track.IsLocalId(track.Id)) &&
             track.DurationSeconds <= long.MaxValue / 1000d && track.PositionSeconds < track.DurationSeconds)
         {
             string title = Display(track.Title), artist = Display(track.Artist), album = Display(track.Album);
@@ -31,7 +34,7 @@ internal static class DiscordActivity
             {
                 var assets = new Dictionary<string, string>();
                 // No local paths, account URLs or third-party catalog URLs.
-                if (Guid.TryParseExact(track.Cover, "D", out var id) && id != Guid.Empty &&
+                if (track.Id > 0 && Guid.TryParseExact(track.Cover, "D", out var id) && id != Guid.Empty &&
                     Endpoints.Protected is { Length: > 0 } coverBase)
                 {
                     assets["large_image"] = $"{coverBase}/media/cover/{id:D}?size=640";

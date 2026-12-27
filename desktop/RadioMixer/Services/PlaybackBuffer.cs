@@ -6,7 +6,7 @@ using NAudio.Wave;
 
 namespace RadioMixer.Services;
 
-/// Un solo brano in RAM. L'unico consumatore è il decoder e la chiusura azzera il buffer.
+/// Una sorgente per brano. Il decoder legge da file locale o dal buffer in RAM.
 internal sealed class PlaybackBuffer : IDisposable
 {
     internal const int FullSizeLimit = 64 * 1024 * 1024;
@@ -17,12 +17,13 @@ internal sealed class PlaybackBuffer : IDisposable
     private readonly byte[] _bytes;
     private readonly int _count;
     private readonly MemoryStream? _mp4;
+    private readonly FileStream? _localFile;
     private readonly IPlaybackTransfer? _transfer;
     private readonly object _gate=new();
     private WaveStream? _reader;
     private bool _disposed,_opened;
     private int _transferLifetime; // bit 1 = buffer disposed, bit 2 = completion finished
-    internal long Bytes => _transfer?.Received??_count;
+    internal long Bytes => _transfer?.Received??_localFile?.Length??_count;
     internal long LimitMs => FullSecondsLimit * 1000L;
     internal string Quality {get;private set;}="";
     internal bool Progressive=>_transfer!=null;
@@ -34,6 +35,90 @@ internal sealed class PlaybackBuffer : IDisposable
         _bytes=bytes;
         _count=count;
         if(!flac)_mp4=new MemoryStream(bytes,0,count,writable:false,publiclyVisible:false);
+    }
+
+    private PlaybackBuffer(FileStream file,WaveStream reader,string quality)
+    {
+        _bytes=[];
+        _localFile=file;
+        _reader=reader;
+        Quality=quality;
+    }
+
+    // Only accept ordinary files on a local drive. Check the directories from
+    // the root down so a link cannot silently redirect a read to a share.
+    private static string LocalPath(string path)
+    {
+        if(string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path) ||
+           !char.IsAsciiLetter(path[0]) || path[1]!=':' || path.AsSpan(2).Contains(':'))
+            throw InvalidAudio();
+        path=Path.GetFullPath(path);
+        string root=Path.GetPathRoot(path)!;
+        if(root.Length!=3 || new DriveInfo(root).DriveType is not
+           (DriveType.Fixed or DriveType.Removable or DriveType.CDRom or DriveType.Ram))
+            throw InvalidAudio();
+        for(int start=root.Length;;)
+        {
+            int end=path.IndexOf(Path.DirectorySeparatorChar,start);
+            var attributes=File.GetAttributes(end<0?path:path[..end]);
+            if((attributes & (FileAttributes.ReparsePoint|FileAttributes.Offline))!=0)throw InvalidAudio();
+            if(end<0)return path;
+            start=end+1;
+        }
+    }
+
+    internal static PlaybackBuffer OpenLocal(string path,CancellationToken ct=default)
+    {
+        FileStream? file=null;
+        WaveStream? reader=null;
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            path=LocalPath(path);
+            string codec=Path.GetExtension(path).ToUpperInvariant() switch
+            {
+                ".AIF" or ".AIFF"=>"AIFF",
+                ".M4A"=>"M4A",
+                ".AAC"=>"AAC",
+                ".MP3"=>"MP3",
+                ".WMA"=>"WMA",
+                ".WAV"=>"WAV",
+                ".FLAC"=>"FLAC",
+                ".OGG" or ".OGA"=>"OGG",
+                _=>throw InvalidAudio()
+            };
+            // Pass an already-open stream, never a URL or a path to a resolver.
+            // WASAPI reads and seeks on demand, even for large lossless files.
+            // A folder may be reorganized during playback. Keep reading the
+            // current file without locking its name against a move or replace.
+            file=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete);
+            if(file.Length==0)throw InvalidAudio();
+            reader=codec switch
+            {
+                "AIFF"=>new AiffFileReader(file),
+                "OGG"=>new VorbisWaveStream(file),
+                _=>new StreamMediaFoundationReader(file,new MediaFoundationReader.MediaFoundationReaderSettings
+                {
+                    SingleReaderObject=false, RepositionInRead=true, RequestFloatOutput=true
+                })
+            };
+            ct.ThrowIfCancellationRequested();
+            double seconds=reader.TotalTime.TotalSeconds;
+            if(!double.IsFinite(seconds) || seconds<=0 || seconds>FullSecondsLimit)
+                throw new HumanError(Loc.T("EmptyOrLongTrack"));
+            int bits=reader is AiffFileReader?reader.WaveFormat.BitsPerSample:0;
+            int bitrate=codec is "MP3" or "AAC" or "M4A" or "WMA" or "OGG"
+                ?(int)Math.Min(int.MaxValue,file.Length*8d/seconds):0;
+            string quality=Format.AudioQuality(codec,reader.WaveFormat.SampleRate,bits,bitrate,true);
+            return new PlaybackBuffer(file,reader,quality);
+        }
+        catch(Exception ex)
+        {
+            try{reader?.Dispose();}
+            finally{file?.Dispose();}
+            if(ex is OperationCanceledException or HumanError or FileNotFoundException or DirectoryNotFoundException)throw;
+            throw new HumanError(Loc.F("AudioReadError",ex.HResult));
+        }
     }
 
     private PlaybackBuffer(IPlaybackTransfer source,WaveStream reader,Task completion,string quality)
@@ -333,6 +418,7 @@ internal sealed class PlaybackBuffer : IDisposable
                 _reader=null;
                 SignalTransferLifetime(1);
                 _mp4?.Dispose();
+                _localFile?.Dispose();
                 CryptographicOperations.ZeroMemory(_bytes);
             }
         }

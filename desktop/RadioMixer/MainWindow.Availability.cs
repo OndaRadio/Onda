@@ -44,6 +44,7 @@ public partial class MainWindow
 
     private bool IsTrackAvailable(Track song)
     {
+        if(LocalOnly && !song.IsLocal)return false;
         if(song.SpatialOnly || song.Unavailable)return false;
         if(!song.HasAudioModes && Store.Tracks.TryGetValue(song.Id,out var known) && known.SpatialOnly)return false;
         if(!_confirmedUnavailable.TryGetValue(song.Id,out var flag))return true;

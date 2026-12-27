@@ -52,7 +52,16 @@ public partial class MainWindow
         string number=Format.Count(count);
         string summary=Loc.F("TrackSelectionCount",number);
         SelectionBar.FlowDirection=Loc.Direction;
-        bool editable=_activeList is {} mix && EditableSelection(mix);
+        bool local=_page==Page.LocalFiles;
+        bool toQueue=local || (_page==Page.Queue && table.SelectedItems.Cast<TrackItem>().Any(s=>s.Item.IsLocal));
+        string add=Loc.T(toQueue?"LocalAddToQueue":"AddToPlaylist");
+        SelectionAddLabel.Text=add;
+        SelectionAdd.Tip(add);
+        AutomationProperties.SetName(SelectionAdd,add);
+        string remove=Loc.T(local?"LocalRemove":"RemoveFromPlaylist");
+        SelectionRemove.Tip(remove);
+        AutomationProperties.SetName(SelectionRemove,remove);
+        bool editable=local || _activeList is {} mix && EditableSelection(mix);
         bool wide=Body.ActualWidth>=(editable?630:510);
         SelectionSummary.Text=wide?summary:number;
         SelectionSummary.ToolTip=summary;
@@ -61,7 +70,8 @@ public partial class MainWindow
         SelectionAddLabel.Visibility=wide?Visibility.Visible:Visibility.Collapsed;
         SelectionRemoveLabel.Visibility=wide?Visibility.Visible:Visibility.Collapsed;
         SelectionRemove.Visibility=editable?Visibility.Visible:Visibility.Collapsed;
-        if(_activeList is {} list && editable)
+        if(local)SelectionRemove.IsEnabled=true;
+        else if(_activeList is {} list && editable)
             SelectionRemove.IsEnabled=list.Kind==ListKind.SpotifyPlaylist
                 ? !_spotifyPlaylistWrites.Contains(list.Id)
                 : !_playlistWrites.Contains((list.Kind==ListKind.Personal?_tidal!:_api,list.Id));
@@ -69,6 +79,11 @@ public partial class MainWindow
 
     private void ConfirmSelectionRemoval()
     {
+        if(_page==Page.LocalFiles && SelectedTable() is {} locals)
+        {
+            RemoveLocalTracks(locals.OrderedSelection());
+            return;
+        }
         if(SelectedTable() is not {} table || _activeList is not {} list || !EditableSelection(list))return;
         var revision=(_profileRevision,_tidalRevision,_spotifyRevision);
         // A selected duplicate is an occurrence, not permission to delete

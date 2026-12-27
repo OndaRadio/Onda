@@ -239,7 +239,7 @@ public partial class MainWindow
 
     private void CheckCollections(bool activated)
     {
-        if(!_ready || _shutting || _isolated)return;
+        if(!_ready || _shutting || _isolated || LocalOnly)return;
         ReconcileLinkedStationsIfReady();
         if(TidalLinked)
         {

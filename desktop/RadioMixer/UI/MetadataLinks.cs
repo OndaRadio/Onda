@@ -34,15 +34,21 @@ internal static class MetadataLinks
     internal static void Title(TextBlock label, Track? song, string fallback, Action<Track> navigate)
     {
         label.Inlines.Clear();
-        if(song is { Id:>0, Title.Length:>0 })
+        if(song is { Title.Length:>0 } && (song.Id>0 || song.IsLocal))
             Add(label,song.Title,Loc.F("ShowTrackLink",song.Title),()=>navigate(song),true);
         else label.Text=fallback;
-        SetHint(label,song is { Id:>0,Title.Length:>0 }?song.Title:fallback);
+        SetHint(label,song is { Title.Length:>0 } && (song.Id>0 || song.IsLocal)?song.Title:fallback);
     }
 
     internal static void Artists(TextBlock label, Track? song, string fallback, Action<ArtistCredit,Track> navigate, bool tabStop=true)
     {
         label.Inlines.Clear();
+        if(song?.IsLocal==true)
+        {
+            label.Text=song.Artist.Length>0?song.Artist:Loc.T("LocalUnknownArtist");
+            SetHint(label,label.Text);
+            return;
+        }
         if(song is { Id:>0, Artist.Length:>0 })
         {
             foreach(var artist in song.Artists())

@@ -23,7 +23,7 @@ public partial class MainWindow
     private bool WaitingForDiscordTrack()
     {
         if (_link.Current is { } live)
-            return CanShareRadio(live) && (live.Buffering || live.PendingId > 0 || live.Id == 0 || live.Id != _current?.Id);
+            return CanShareRadio(live) && (live.Buffering || live.PendingId > 0 || !MatchesLiveTrack(live, _current));
 
         // The last audible track may still be playing during Spotify matching.
         // Never publish the selected row until its audio actually starts.
@@ -35,22 +35,29 @@ public partial class MainWindow
     private DiscordTrack? DiscordNowPlaying()
     {
         // The player can display the last selection even with no audio source.
-        if (_shutting || _awaitingGame != null || _loadingAudio != null || _current is not { Id: > 0 } song)
+        if (_shutting || _awaitingGame != null || _loadingAudio != null || _current is not { } song)
+            return null;
+        if (song.IsLocal ? !Track.IsLocalId(song.Id) : song.Id <= 0)
             return null;
 
-        string title = song.Title, artist = song.Artist, cover = song.Cover;
+        string title = song.Title, artist = song.Artist, album = song.Album, cover = song.Cover;
         long positionMs, durationMs;
         if (_link.Current is { } live)
         {
             // A station change may leave the previous track visible until the next poll.
-            if (!CanShareRadio(live) || live.Buffering || live.PendingId > 0 || live.Id != song.Id)
+            if (!CanShareRadio(live) || live.Buffering || live.PendingId > 0 || !MatchesLiveTrack(live, song))
                 return null;
 
-            if (!string.IsNullOrWhiteSpace(live.Title)) title = live.Title;
-            else if (title == Loc.T("OnAirTrack")) return null;
-            if (!string.IsNullOrWhiteSpace(live.Artist)) artist = live.Artist;
-            if (live.Cover != cover && Guid.TryParseExact(live.Cover, "D", out var slug) && slug != Guid.Empty)
-                cover = live.Cover;
+            // For a local station the launcher already resolved the indexed file.
+            // Only use the radio for timing, never for local paths or cover keys.
+            if (!song.IsLocal)
+            {
+                if (!string.IsNullOrWhiteSpace(live.Title)) title = live.Title;
+                else if (title == Loc.T("OnAirTrack")) return null;
+                if (!string.IsNullOrWhiteSpace(live.Artist)) artist = live.Artist;
+                if (live.Cover != cover && Guid.TryParseExact(live.Cover, "D", out var slug) && slug != Guid.Empty)
+                    cover = live.Cover;
+            }
             positionMs = live.PositionMs;
             durationMs = live.DurationMs;
         }
@@ -63,10 +70,28 @@ public partial class MainWindow
         }
 
         if (durationMs <= 0) durationMs = song.Seconds * 1000L;
+        if (song.IsLocal)
+        {
+            title = LocalDiscordTag(title);
+            if (title.Length == 0) title = LocalDiscordTag(System.IO.Path.GetFileNameWithoutExtension(song.LocalPath!));
+            artist = LocalDiscordTag(artist);
+            if (artist.Length == 0) artist = Loc.T("LocalUnknownArtist");
+            album = LocalDiscordTag(album);
+            cover = "";
+        }
         if (durationMs <= 0 || string.IsNullOrWhiteSpace(title) || string.IsNullOrWhiteSpace(artist))
             return null;
 
-        return new DiscordTrack(song.Id, title, artist, song.Album, cover,
+        return new DiscordTrack(song.Id, title, artist, album, cover,
             Math.Clamp(positionMs, 0, durationMs) / 1000d, durationMs / 1000d);
+    }
+
+    // Some taggers put an absolute filename or a file URI in a metadata field.
+    private static string LocalDiscordTag(string value)
+    {
+        value = value.Trim();
+        return value.Contains('\\') || value.StartsWith('/') || value.Contains(":/") ||
+            value.StartsWith("file:", StringComparison.OrdinalIgnoreCase) ||
+            value.StartsWith("local:", StringComparison.OrdinalIgnoreCase) ? "" : value;
     }
 }

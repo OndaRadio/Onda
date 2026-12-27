@@ -25,16 +25,26 @@ public partial class MainWindow
     private string _railQuery="";
     private (ListKind Kind,string Id)? _railSelection;
 
+    private void ReleasePlaylistRows()
+    {
+        _railItems.Clear();
+        _railRows.Clear();
+        _railEntries.Clear();
+        PlaylistStack.Children.Clear();
+        _railRange=default;
+        _railSelection=null;
+    }
+
     // Several page/queue/cache callbacks can arrive together. Let the active
     // view settle first, particularly while navigating between two playlists.
     private void RefreshSidebar()
     {
-        if(!_ready || _shutting || _railPending)return;
+        if(!_ready || _shutting || _railPending || LocalOnly)return;
         _railPending=true;
         Dispatcher.InvokeAsync(()=>
         {
             _railPending=false;
-            if(_shutting)return;
+            if(_shutting || LocalOnly)return;
             var style=(_profileRevision,_tidalRevision,_spotifyRevision,Loc.Code,_railCollapsed);
             if(_railStyle!=style)
             {

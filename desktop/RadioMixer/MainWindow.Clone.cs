@@ -43,7 +43,7 @@ public partial class MainWindow
 
     private bool CanClone(Mix source)=>CanCloneToTidal(source) || CanCloneToSpotify(source);
 
-    private Mix RadioEntry(string id)=>_stationData.GetValueOrDefault(id) ??
+    private Mix RadioEntry(string id)=>id==LocalStationId ? LocalStationMix() : _stationData.GetValueOrDefault(id) ??
         _library.FirstOrDefault(m=>m.Id==id) ?? new Mix(id,StationTitle(id),"",0,[]);
 
     private void CloneAction(List<(string,string,Action)> menu,Mix source)

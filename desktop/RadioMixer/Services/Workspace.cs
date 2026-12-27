@@ -93,6 +93,8 @@ internal sealed class Preferences
     // Older settings omit this field and keep the original music + game experience.
     // Only a new installation starts with a pending (null) choice.
     public bool? GameIntegration {get;set;} = true;
+    // Absent in older settings. Keep the existing music / game choice on upgrade.
+    public bool LocalOnly {get;set;}
     // Null leaves the sidebar responsive until the user picks a size.
     public bool? CollapsedLibrary {get;set;}
     public bool? ShowNowPlaying {get;set;}
@@ -324,6 +326,9 @@ internal sealed class Workspace
     public Dictionary<string,Mix> Snapshot {get;} = new(StringComparer.Ordinal);
     public Dictionary<long,Track> Tracks {get;} = [];
     public List<Station> Stations {get;} = [];
+    // This reserved wheel slot must never be treated as a remote playlist ID.
+    internal const string LocalStationId = "local_files";
+    private static bool IsWheelId(string? id,bool personal) => id == LocalStationId || Format.ValidId(id,personal);
     public List<Track> History {get;} = [];
     public string LastStation {get;private set;} = "DJ_MIXER";
     private bool _lastStationExplicit;
@@ -492,7 +497,7 @@ internal sealed class Workspace
             foreach (var pl in arr.OfType<JsonObject>())
             {
                 var id=pl["id"]?.ToString()??"";
-                if (Format.ValidId(id, IsPersonal) && Stations.Count < 16 && Stations.All(s=>s.Id!=id))
+                if (IsWheelId(id, IsPersonal) && Stations.Count < 16 && Stations.All(s=>s.Id!=id))
                     Stations.Add(new Station(id,!string.Equals(pl["shuffle"]?.ToString(),"false",StringComparison.OrdinalIgnoreCase)));
             }
             // An empty wheel is a valid choice, including after disabling the last station.
@@ -508,7 +513,7 @@ internal sealed class Workspace
         }
         else if(Get("custom_playlist_id","").Trim() is { Length:>0 } legacy)
         {
-            if(Format.ValidId(legacy,IsPersonal))Stations.Add(new Station(legacy,Get("custom_playlist_shuffle",true)));
+            if(IsWheelId(legacy,IsPersonal))Stations.Add(new Station(legacy,Get("custom_playlist_shuffle",true)));
             else {InvalidConfig=true;_warningKey = "CheckPreviousStation";}
         }
         if (!InvalidConfig) ReconcileStations();
@@ -635,7 +640,7 @@ internal sealed class Workspace
         HashSet<long> seen = [];
         foreach (var item in Prefs.Played.Where(t=>t is {Id:>0}))
             if (seen.Add(item.Id)) History.Add(item);
-        var ids = Stations.Select(s=>s.Id).Prepend("DJ_MIXER").OrderByDescending(x=>x==LastStation).ToArray();
+        var ids = Stations.Select(s=>s.Id).Where(id=>id!=LocalStationId).Prepend("DJ_MIXER").OrderByDescending(x=>x==LastStation).ToArray();
         foreach (var id in ids)
         {
             var file = Path.Combine(DataDir, id=="DJ_MIXER" ? "RadioHistory.txt" : $"RadioHistory_{id}.txt");
@@ -1472,7 +1477,7 @@ internal sealed class Workspace
             throw new HumanError(Loc.T("ConfigChangedOnDisk"));
         var copy=Config.DeepClone().AsObject();
         var newStations=stations??Stations;
-        if (newStations.Count>16 || newStations.Any(x=>!Format.ValidId(x.Id,(endpoint??Origin)==Endpoints.Personal)) || newStations.DistinctBy(x=>x.Id).Count()!=newStations.Count)
+        if (newStations.Count>16 || newStations.Any(x=>!IsWheelId(x.Id,(endpoint??Origin)==Endpoints.Personal)) || newStations.DistinctBy(x=>x.Id).Count()!=newStations.Count)
             throw new HumanError(Loc.T("StationIdLimit"));
         var target = endpoint??Origin;
         if (target!=Endpoints.Personal && !Endpoints.CommunityAllowed(target)) throw new HumanError(Loc.T("DomainNotAllowed"));
@@ -1503,7 +1508,7 @@ internal sealed class Workspace
     {
         // A saved profile is only a snapshot. Never re-enable a station from it.
         var seen = Prefs.DisabledStations.OfType<Station>().Select(s => s.Id).ToHashSet(StringComparer.Ordinal);
-        return presets.Where(s => s != null && Format.ValidId(s.Id, personal) && seen.Add(s.Id)).Take(16).ToList();
+        return presets.Where(s => s != null && IsWheelId(s.Id, personal) && seen.Add(s.Id)).Take(16).ToList();
     }
 
     private void ReconcileStations()
@@ -1732,7 +1737,7 @@ internal sealed class Workspace
 
     public void RegisterPluginPath()
     {
-        if (PrivateProfile || Prefs.GameIntegration == false || !File.Exists(PluginFile)) return;
+        if (PrivateProfile || (!Prefs.LocalOnly && Prefs.GameIntegration == false) || !File.Exists(PluginFile)) return;
         try
         {
             using var key = Registry.CurrentUser.CreateSubKey(RegistrySubKey);
@@ -1787,9 +1792,16 @@ internal sealed class Workspace
                 Directory.Exists(Path.Combine(dir, "asi")))
                 return true;
 
-            // Tequila and Vodka auto-load mods/ even when the mods folder is created during installation.
+            // Tequila, Vodka, PascalVODKA, Vodka Continued, VIctory Suspect and Coroq auto-load mods/ even when the mods folder is created during installation.
             if (File.Exists(Path.Combine(dir, "tequila.exe")) ||
-                File.Exists(Path.Combine(dir, "vodka.exe")))
+                File.Exists(Path.Combine(dir, "vodka.exe")) ||
+                File.Exists(Path.Combine(dir, "vodka-avx1.exe")) ||
+                File.Exists(Path.Combine(dir, "vodka-continued.exe")) ||
+                File.Exists(Path.Combine(dir, "victory-suspect.exe")) ||
+                File.Exists(Path.Combine(dir, "suspect.exe")) ||
+                File.Exists(Path.Combine(dir, "coroq-engine.exe")) ||
+                File.Exists(Path.Combine(dir, "bin", "victory-suspect.exe")) ||
+                File.Exists(Path.Combine(dir, "bin", "coroq-engine.exe")))
                 return true;
 
             return false;
@@ -1909,24 +1921,41 @@ internal sealed class Workspace
 
     internal static readonly string[] KnownPortalExecutables =
     [
-        "tequila.exe", "vodka.exe", "larp.exe", "darner.exe",
-        "victory.exe", "xcl.exe", "foxhound.exe", "kelvaroq.exe",
+        "tequila.exe", "vodka.exe", "vodka-avx1.exe", "vodka-continued.exe", "larp.exe", "darner.exe",
+        "victory.exe", "victory-suspect.exe", "suspect.exe",
+        "xcl.exe", "foxhound.exe", "kelvaroq.exe", "coroq-engine.exe",
         "game_scarlett_master.exe"
     ];
 
     internal static string PortalDisplayName(string exePathOrName)
     {
         string stem = Path.GetFileNameWithoutExtension(exePathOrName);
-        return stem.ToLowerInvariant() switch
+        string lower = stem.ToLowerInvariant();
+        if (lower is "vodka" or "vodka-avx1")
+        {
+            try
+            {
+                string? dir = Path.GetDirectoryName(exePathOrName);
+                if (!string.IsNullOrEmpty(dir) && Path.IsPathFullyQualified(dir) &&
+                    File.Exists(Path.Combine(dir, "Run-Pascal.cmd")))
+                    return "PascalVODKA";
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { }
+        }
+        return lower switch
         {
             "tequila" => "Tequila",
             "vodka" => "Vodka",
+            "vodka-avx1" => "PascalVODKA (AVX1)",
+            "vodka-continued" => "Vodka Continued",
             "larp" => "LARP",
             "darner" => "Darner",
             "victory" => "Victory",
+            "victory-suspect" or "suspect" => "VIctory Suspect",
             "xcl" => "XCL",
             "foxhound" => "Foxhound",
             "kelvaroq" => "Kelvaroq",
+            "coroq-engine" => "Coroq",
             "game_scarlett_master" => "Scarlett",
             _ => string.IsNullOrWhiteSpace(stem) ? "Portal" : stem
         };
@@ -1963,14 +1992,18 @@ internal sealed class Workspace
             }
 
             if (FindInDir(full) is { } direct) return direct;
+            if (FindInDir(Path.Combine(full, "bin")) is { } binExe) return binExe;
             string leaf = Path.GetFileName(full);
             if (leaf.Equals("mods", StringComparison.OrdinalIgnoreCase) ||
                 leaf.Equals("plugins", StringComparison.OrdinalIgnoreCase) ||
                 leaf.Equals("asi", StringComparison.OrdinalIgnoreCase))
             {
                 string? parent = Path.GetDirectoryName(full);
-                if (!string.IsNullOrEmpty(parent) && FindInDir(parent) is { } parentExe)
-                    return parentExe;
+                if (!string.IsNullOrEmpty(parent))
+                {
+                    if (FindInDir(parent) is { } parentExe) return parentExe;
+                    if (FindInDir(Path.Combine(parent, "bin")) is { } parentBinExe) return parentBinExe;
+                }
             }
             return null;
         }
@@ -2109,6 +2142,33 @@ internal sealed class Workspace
             if (SafeDirectoryExists(desktop)) rootsToScan.Add(desktop);
         }
 
+        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (!string.IsNullOrEmpty(localAppData))
+        {
+            TryAddFolder(Path.Combine(localAppData, "VODKA"));
+            TryAddFolder(Path.Combine(localAppData, "PascalVODKA"));
+            TryAddFolder(Path.Combine(localAppData, "Vodka Continued"));
+            string suspectRoot = Path.Combine(localAppData, "VIctorySuspect");
+            TryAddFolder(suspectRoot);
+            string suspectEngines = Path.Combine(suspectRoot, "engines");
+            if (SafeDirectoryExists(suspectEngines)) rootsToScan.Add(suspectEngines);
+            TryAddFolder(Path.Combine(localAppData, "Coroq"));
+            TryAddFolder(Path.Combine(localAppData, "Programs", "Coroq"));
+        }
+        foreach (string regPath in new[] { @"Software\Vodka Continued", @"Software\VODKA" })
+        {
+            try
+            {
+                using var key = Registry.CurrentUser.OpenSubKey(regPath);
+                if (key?.GetValue("InstallDir") is string installDir && !string.IsNullOrWhiteSpace(installDir))
+                    TryAddFolder(installDir.Trim().Trim('"'));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException) { }
+        }
+        string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        if (!string.IsNullOrEmpty(programFiles))
+            TryAddFolder(Path.Combine(programFiles, "Coroq"));
+
         int dirsVisited = 0;
         const int maxDirsVisited = 180;
         foreach (string root in rootsToScan)
@@ -2129,8 +2189,12 @@ internal sealed class Workspace
                             string leaf = Path.GetFileName(grand);
                             if (leaf.Contains("tequila", StringComparison.OrdinalIgnoreCase) ||
                                 leaf.Contains("vodka", StringComparison.OrdinalIgnoreCase) ||
+                                leaf.Contains("pascal", StringComparison.OrdinalIgnoreCase) ||
                                 leaf.Contains("larp", StringComparison.OrdinalIgnoreCase) ||
                                 leaf.Contains("darner", StringComparison.OrdinalIgnoreCase) ||
+                                leaf.Contains("suspect", StringComparison.OrdinalIgnoreCase) ||
+                                leaf.Contains("victory", StringComparison.OrdinalIgnoreCase) ||
+                                leaf.Contains("coroq", StringComparison.OrdinalIgnoreCase) ||
                                 leaf.Contains("scarlett", StringComparison.OrdinalIgnoreCase))
                             {
                                 TryAddFolder(grand);

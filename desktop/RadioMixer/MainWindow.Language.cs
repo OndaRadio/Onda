@@ -100,8 +100,34 @@ public partial class MainWindow
 
     private void SetupNavigation()
     {
+        _localNavTitle=null;
+        LocalNavigation.Children.Clear();
+        LocalNavigation.Visibility=LocalOnly?Visibility.Visible:Visibility.Collapsed;
+        // The local destinations are always one click away in the header.
+        HistoryButtons.Visibility=QueueButton.Visibility=LocalOnly?Visibility.Collapsed:Visibility.Visible;
+        BrandButton.Tip(Loc.T(LocalOnly?"LocalFiles":"Home"));
+        if(!Store.PrivateProfile)SearchBorder.Visibility=AccountBtn.Visibility=LocalOnly?Visibility.Collapsed:Visibility.Visible;
+        if(LocalOnly)
+        {
+            LocalNavigation.FlowDirection=Loc.Direction;
+            foreach(var (page,label,icon) in new[]{(Page.LocalFiles,"LocalFiles","file-music"),(Page.Stations,"Radio","radio"),(Page.Queue,"Queue","list-music")})
+            {
+                var title=Text(Loc.T(label),13,"Text",650);
+                if(page==Page.LocalFiles)_localNavTitle=title;
+                var line=H(Icon(icon,17).Spaced(0,0,9),title);
+                var button=ButtonOf(line,()=>Navigate(page),style:"Round").Spaced(0,0,4).Put(LocalNavigation);
+                button.Height=34;
+                button.Tag=page;
+                button.Padding=new Thickness(13,0,13,0);
+                AutomationProperties.SetName(button,title.Text);
+                AutomationProperties.SetAutomationId(button,"LocalNav"+label);
+            }
+            LocalNavProgress(_localScan);
+            return;
+        }
         AddNav(Loc.T("Home"),Page.Home);
         AddNav(Loc.T("Library"),Page.Library);
+        AddNav(Loc.T("LocalFiles"),Page.LocalFiles);
         if(GameIntegrationEnabled)AddNav(Loc.T("Radio"),Page.Stations);
         AddNav(Loc.T("History"),Page.History);
     }

@@ -31,12 +31,14 @@ internal static class Format
             "MP4A.40.2" or "AAC-LC" or "AAC LC" or "AAC"=>"AAC",
             "MP4A.40.5" or "MP4A.40.29" or "HE-AAC" or "HE-AACV2" or "HE-AAC V2"=>"HE-AAC",
             "MP3"=>"MP3",
+            "OGG" or "OGA" or "VORBIS" or "OGG VORBIS"=>"Ogg Vorbis",
+            "WAV" or "AIFF" or "M4A" or "WMA"=>codec,
             _=>Quality(codec)
         };
         List<string> parts=[];
         if(label.Length>0)parts.Add(label);
         // A lossy decoder can report its PCM output precision. That is not a source bit depth.
-        bool sourceDepth=bits is >=8 and <=64 && label is "FLAC" or "Lossless" or "Hi-Res";
+        bool sourceDepth=bits is >=8 and <=64 && label is "FLAC" or "Lossless" or "Hi-Res" or "AIFF" or "WAV";
         if(sourceDepth)parts.Add(bits+" bit");
         if(rate is >=8000 and <=768000)parts.Add((rate/1000d).ToString("0.###",Loc.Culture)+" kHz");
         if(!sourceDepth && bandwidth is >=1000 and <=30000000)
@@ -325,6 +327,11 @@ internal sealed record Track(long Id, string Title, string Artist, string Album 
     public string? SpotifyUri {get;init;}
     [JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)]
     public string? ExternalCover {get;init;}
+    // Paths belong exclusively to the device's music index. A playlist or
+    // saved play queue can never supply a filename to the desktop decoder.
+    [JsonIgnore] public string? LocalPath { get; init; }
+    [JsonIgnore] public bool IsLocal => !string.IsNullOrEmpty(LocalPath);
+    internal static bool IsLocalId(long id) => id is < 0 and not long.MinValue && (id & 1) == 0;
     [JsonIgnore] public bool IsResolved => Id > 0;
     internal (long Id,bool SpatialOnly,bool Unavailable) Edition=>(Id,SpatialOnly,Unavailable);
     internal (long Id,DateTimeOffset? AddedAt,int Seconds,string Quality,bool SpatialOnly,bool Unavailable) DisplayKey=>
@@ -408,7 +415,8 @@ internal sealed record Track(long Id, string Title, string Artist, string Album 
               SpatialOnly=RadioMixer.Services.CatalogAvailability.IsSpatialOnly(t),
               Isrc=t.Str("isrc") is {Length:>0} rawIsrc ? (Format.NormalizeIsrc(rawIsrc) is {Length:>0} normIsrc ? normIsrc : rawIsrc.Trim().ToUpperInvariant()) : null };
     }
-    public object Payload() => new { id=Id,title=Title,artist=new{name=Artist},album=new {id = AlbumId, title = Album,cover=Cover},duration=Seconds,audioQuality=Quality };
+    public object Payload() => IsLocal ? throw new InvalidOperationException(Loc.T("LocalOnDevice")) :
+        new { id=Id,title=Title,artist=new{name=Artist},album=new {id = AlbumId, title = Album,cover=Cover},duration=Seconds,audioQuality=Quality };
     public static List<Track> Read(JsonElement list) => list.Items().Select(Parse).OfType<Track>().ToList();
 }
 
@@ -503,6 +511,7 @@ internal sealed record Grant(string Token, DateTimeOffset RenewAfter, string Ori
 }
 internal sealed record PlayState
 {
+    public bool DeviceOnly {get;init;}
     public bool ShuffleSupported {get;init;}
     public bool Shuffle {get;init;}
     public int V {get;init;}
@@ -535,7 +544,7 @@ internal sealed record PlayState
 }
 internal sealed record JobProgress(string JobId, string Status, string PlaylistId, int Processed, int Matched, int Total, int Failed);
 internal enum ProfileMode { Community, Personal }
-internal enum Page { Home, Library, Stations, Search, Playlist, Queue, History, Settings, Favorites, Artist }
+internal enum Page { Home, Library, Stations, Search, Playlist, Queue, History, Settings, Favorites, Artist, LocalFiles }
 internal class HumanError(string message): Exception(message);
 
 // Only locally recognized statuses reach the user. Never surface the upstream

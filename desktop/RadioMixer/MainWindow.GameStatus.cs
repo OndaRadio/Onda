@@ -25,7 +25,7 @@ public partial class MainWindow
         _gameProbeCts?.Cancel();
         _gameProbeCts=null;
         _nextGameProbe=0;
-        if(!GameIntegrationEnabled)
+        if(!GameLinkEnabled)
         {
             _gameDetected=false;
             _detectedHostExePath=null;
@@ -46,7 +46,7 @@ public partial class MainWindow
     // Windows default for ONDA, but cannot authorize a radio command.
     private void CheckGamePresence()
     {
-        if(!GameIntegrationEnabled || _isolated || _shutting || _link.Connected ||
+        if(!GameLinkEnabled || _isolated || _shutting || _link.Connected ||
             _gameProbeCts!=null || Environment.TickCount64<_nextGameProbe)return;
         _nextGameProbe=Environment.TickCount64+(_pendingGameHandoff!=null?450:2500);
         var probe=_gameProbeCts=CancellationTokenSource.CreateLinkedTokenSource(Life);
@@ -316,6 +316,7 @@ public partial class MainWindow
     private void RefreshGameSettingsIfOpen()
     {
         if(_page==Page.Settings && !_shutting) SettingsPage();
+        else if(LocalOnly && _page==Page.Stations && !_shutting)DeviceRadioPage();
     }
 
     private async Task AttachToGameAsync(bool elevate)

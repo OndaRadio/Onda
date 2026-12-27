@@ -1,6 +1,6 @@
 # ONDA — Windows x64 Music Player & In-Game Radio
 
-**ONDA** is a native Windows x64 (`.NET 10` WPF) desktop music player and in-game radio launcher with lossless FLAC streaming, two-way **Spotify** & **TIDAL** sync (likes, playlists, and folders), public **Apple Music** playlist import/sync, Discord Activity, and plug-and-play support for x64 game portals.
+**ONDA** is a native Windows x64 (`.NET 10` WPF) desktop music player and in-game radio launcher with lossless FLAC streaming, offline **Local files** playback & in-game radio (with embedded album covers), two-way **Spotify** & **TIDAL** sync (likes, playlists, and folders), public **Apple Music** playlist import/sync, Discord Activity, and plug-and-play support for x64 game portals.
 
 > **Download:** Get the latest **`ONDA-Windows-x64.zip`** from [**GitHub Releases**](https://github.com/OndaRadio/Onda/releases/latest) · **Community:** [Fluxer](https://fluxer.gg/ivpIfzDR)
 
@@ -14,9 +14,9 @@
 3. Run **`ONDA.exe`** and sign in with **Google** (and optionally link **Spotify** or **TIDAL** from the **Account** menu).
 
 ### 2. Install the In-Game Mod
-Pick the option that matches your portal (**Vodka**, **Tequila**, **LARP**, **Darner**, **Victory**, **XCL**, **Foxhound**, **Kelvaroq**, etc.):
+Pick the option that matches your portal (**Vodka**, **Vodka Continued**, **PascalVODKA**, **VIctory Suspect**, **Coroq**, **Tequila**, **LARP**, **Darner**, **Victory**, **XCL**, **Foxhound**, **Kelvaroq**, etc.):
 
-- **Auto-detect / Install (Recommended — Vodka, Tequila & portals with a `mods` / `plugins` folder):**
+- **Auto-detect / Install (Recommended — Vodka, Vodka Continued, PascalVODKA, VIctory Suspect, Coroq, Tequila & portals with a `mods` / `plugins` folder):**
   1. In ONDA, open **Settings → Game & radio → In-game plugin (Auto-loader)**.
   2. Click **Auto-detect** (or **Install** to pick your portal / `mods` folder manually). ONDA automatically installs `OndaRadioLoader.dll` and registers the path.
   3. Launch the game with `ONDA.exe` open — the radio connects automatically.
@@ -48,7 +48,8 @@ Open **Radio → Add station** (or click **Add to radio** on any playlist / Like
 
 ## Accounts, Library Sync & Features
 
-- **Google (ONDA account):** Required for cloud playlists, catalog search, YouTube/public playlist imports, and in-game radio sync. *(During sign-in, a temporary local callback page briefly opens on `http://localhost:5173` — close it once ONDA confirms.)*
+- **Local files (100% offline):** Add local audio files or folders (`MP3`, `FLAC`, `WAV`, `M4A`, `AAC`, `OGG`, `AIFF`, `WMA`) from **Local files** and click **Add to radio** to play them in game with embedded album covers and real-time beat reactions. Switch **Settings → Usage mode** to **Local files only** to use ONDA completely offline without signing in.
+- **Google (ONDA account):** Required for cloud playlists, catalog search, YouTube/public playlist imports, and online radio sync. *(During sign-in, a temporary local callback page briefly opens on `http://localhost:5173` — close it once ONDA confirms.)*
 - **Spotify (no password, no subscription needed):** Open **Settings → Spotify account → Link Spotify** and confirm the pairing code on `spotify.com/pair`. Includes two-way sync for Liked Songs, editable playlists, and sidebar folders, with automatic lossless FLAC playback matching.
 - **TIDAL:** Click **Link TIDAL** and confirm in your browser for full Liked Songs, playlists, and two-way folder sync (enable write sync in **Settings** if read-only).
 - **Apple Music:** Paste any **public** `music.apple.com/.../playlist/...` link in **Library → Import URL** or **Radio → Add station** to import and auto-sync it with your radio or Spotify/TIDAL account.

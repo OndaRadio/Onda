@@ -6,6 +6,7 @@ namespace RadioMixer;
 public partial class MainWindow
 {
     private Mix? _playbackOrigin;
+    private bool _queueTrimmed;
     private PendingPages? _pendingPages;
     private const int RecentShuffleHistoryCap = 60;
     private readonly List<long> _recentShuffleIds = [];
@@ -35,6 +36,7 @@ public partial class MainWindow
     private void SetPlaybackOrigin(Mix? source, bool djMix=false)
     {
         _pendingPages=null;
+        _queueTrimmed=false;
         _playbackOrigin=source;
         _playbackFavoritesAccount=FavoritesAccount(source);
         _playingDjMix=source is {Kind:ListKind.Radio,Id:"DJ_MIXER"} || (source==null && djMix);
@@ -48,6 +50,43 @@ public partial class MainWindow
         _queue.Clear();
         _originalOrder.Clear();
         _queueIndex=-1;
+    }
+
+    // A search with one hit is a useful way to pick the first song. There is
+    // nothing to shuffle in that one row. Recover the rest from its own source,
+    // never from the page the user happens to be browsing or from history.
+    private bool CompleteSingleShuffle()
+    {
+        if(!DesktopShuffle || GameAudio || _queueTrimmed || _playingDjMix ||
+            _queue.Count!=1 || _queueIndex!=0 || _originalOrder.Count!=1 || _originalOrder[0].Id!=_queue[0].Id ||
+            _followingPlaylist!=null || _pendingPages!=null || _playbackOrigin is not {} source ||
+            !IsPlaybackSource(source) || source.Kind is ListKind.History or ListKind.Queue or ListKind.Radio)return false;
+        bool local=source.Kind==ListKind.Local;
+        if(local && source.Id!="local-files")return false;
+        if(source.Tracks.Count<2)
+        {
+            var loaded=local ? LocalFilesMix() : LibraryVersion(source);
+            if(loaded==null || !IsPlaybackSource(loaded) || loaded.Tracks.Count<2 || loaded.Tracks.Count<loaded.Total)return false;
+            source=loaded;
+        }
+        var current=_queue[0];
+        var order=local?_localOrder:_trackOrders.GetValueOrDefault((source.Kind,source.Id));
+        var rows=order.Apply(source.Tracks.Where(IsTrackAvailable).ToList()).ToList();
+        int index=rows.FindIndex(t=>ReferenceEquals(t,current));
+        if(index<0)index=rows.FindIndex(t=>t.Id==current.Id && t.AddedAt==current.AddedAt);
+        if(index<0)index=rows.FindIndex(t=>t.Id==current.Id);
+        if(index<0 && !string.IsNullOrEmpty(current.SpotifyUri))
+            index=rows.FindIndex(t=>t.SpotifyUri==current.SpotifyUri);
+        if(index<0)return false;
+        rows[index]=current;
+        var rest=rows.Where(t=>t.Id!=current.Id &&
+            (string.IsNullOrEmpty(current.SpotifyUri) || t.SpotifyUri!=current.SpotifyUri));
+        var more=SmartShuffled(rest,[current],source);
+        if(more.Count==0)return false;
+        _playbackOrigin=source;
+        _originalOrder=rows;
+        _queue.AddRange(more);
+        return true;
     }
 
     private PendingPages CapturePlaylistPages(Mix active,bool shuffle)
@@ -182,13 +221,18 @@ public partial class MainWindow
         var remaining=latest.Tracks.Where(IsTrackAvailable).Select(t=>t.Id).ToHashSet();
         var removed=previous.Tracks.Select(t=>t.Id).Where(id=>!remaining.Contains(id)).ToHashSet();
         _playbackOrigin=latest;
-        if(removed.Count==0)return;
         // Keep manual additions, the listening order and the exact cursor.
         // If the current song was removed, the next advance starts at its successor.
-        int heard=_queue.Take(_queueIndex+1).Count(t=>removed.Contains(t.Id));
-        _queueIndex-=heard;
-        _originalOrder.RemoveAll(t=>removed.Contains(t.Id));
-        _queue.RemoveAll(t=>removed.Contains(t.Id));
+        if(removed.Count>0)
+        {
+            int heard=_queue.Take(_queueIndex+1).Count(t=>removed.Contains(t.Id));
+            _queueIndex-=heard;
+            _originalOrder.RemoveAll(t=>removed.Contains(t.Id));
+            _queue.RemoveAll(t=>removed.Contains(t.Id));
+        }
+        if(!CompleteSingleShuffle() && removed.Count==0)return;
+        RefreshNowPanel();
+        RefreshTaskbarTransport();
         if(_page==Page.Queue)QueuePage();
     }
 
@@ -208,7 +252,7 @@ public partial class MainWindow
 
     private string? ResolveHistoryStationId(Mix? source)
     {
-        if(source==null)return null;
+        if(source==null || source.Id==LocalStationId)return null;
         if(source.Id=="DJ_MIXER")return "DJ_MIXER";
         if(Store.Stations.Any(s=>s.Id==source.Id))return source.Id;
         if(RadioIdFor(source) is {Length:>0} radioId && Store.Stations.Any(s=>s.Id==radioId))return radioId;
@@ -217,7 +261,7 @@ public partial class MainWindow
 
     private string? RadioHistoryPathFor(string? stationId)
     {
-        if(string.IsNullOrEmpty(stationId) || Store.IsPersonal)return null;
+        if(string.IsNullOrEmpty(stationId) || stationId==LocalStationId || Store.IsPersonal)return null;
         string file=stationId=="DJ_MIXER" ? "RadioHistory.txt" : $"RadioHistory_{SanitizeHistoryToken(stationId)}.txt";
         return Path.Combine(Store.DataDir,file);
     }
@@ -338,16 +382,19 @@ public partial class MainWindow
         }
 
         // 1. In-game persisted RadioHistory*.txt (if station-backed and not in private/personal profile)
-        if(RadioHistoryPathFor(ResolveHistoryStationId(source)) is { } historyPath)
+        if(!LocalOnly && RadioHistoryPathFor(ResolveHistoryStationId(source)) is { } historyPath)
         {
             foreach(var (id,key) in ReadRadioHistoryEntries(historyPath))Push(id,key);
         }
 
         // 2. Desktop listening history (Store.History is newest-first -> reverse to oldest-first)
-        for(int i=Store.History.Count-1;i>=0;i--)
+        if(!LocalOnly)
         {
-            var t=Store.History[i];
-            Push(t.Id,SmartShuffle.NormalizeTrackKey(t.Title,SmartShuffle.PrimaryArtistRaw(t)));
+            for(int i=Store.History.Count-1;i>=0;i--)
+            {
+                var t=Store.History[i];
+                Push(t.Id,SmartShuffle.NormalizeTrackKey(t.Title,SmartShuffle.PrimaryArtistRaw(t)));
+            }
         }
 
         // 3. Current desktop session exact shuffle memory (oldest -> newest)

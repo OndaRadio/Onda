@@ -21,7 +21,7 @@ public partial class MainWindow
 
         // A queue can keep the culture in effect when Play was pressed, even
         // if the user switches the display language as more pages arrive.
-        private IComparer<Track> GetComparer(CultureInfo? culture)
+        private IComparer<Track> GetComparer(CultureInfo? culture,bool localFiles=false)
         {
             var text=StringComparer.Create(culture??Loc.Culture,true);
             var descending=Descending;
@@ -51,6 +51,7 @@ public partial class MainWindow
                 TrackField.Album=>ByKey(t=>Name(t.Album),text),
                 TrackField.DateAdded=>ByKey(t=>t.AddedAt),
                 TrackField.Duration=>ByKey<int?>(t=>t.Seconds>0?t.Seconds:null),
+                TrackField.Quality when localFiles=>ByKey(t=>Name(t.Quality),text),
                 TrackField.Quality=>ByKey(QualityLevel),
                 _=>ByKey(t=>Name(t.Title),text)
             };
@@ -59,7 +60,7 @@ public partial class MainWindow
         public IReadOnlyList<Track> Apply(IReadOnlyList<Track> source,CultureInfo? culture=null)
         {
             if(By==TrackField.Original || source.Count<2)return source;
-            return source.Order(GetComparer(culture)).ToList();
+            return source.Order(GetComparer(culture,source[0].IsLocal)).ToList();
         }
 
         // Only sort the new page. Earlier occurrences win ties just as they

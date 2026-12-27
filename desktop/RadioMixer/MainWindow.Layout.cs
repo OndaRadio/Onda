@@ -49,9 +49,10 @@ public partial class MainWindow
     private bool ArrangeWorkspace(double width,bool wide)
     {
         var locked=Store.PrivateProfile && !_api.SignedIn;
-        bool showPanel=!locked && (Store.Prefs.ShowNowPlaying??
+        bool canShowPanel=!locked && (!LocalOnly || _current?.IsLocal==true);
+        bool showPanel=canShowPanel && (Store.Prefs.ShowNowPlaying??
             (wide && _page==Page.Playlist && _current!=null));
-        bool compact=(Store.Prefs.CollapsedLibrary??width<1040) || showPanel && width<BothPanesWidth;
+        bool compact=!LocalOnly && ((Store.Prefs.CollapsedLibrary??width<1040) || showPanel && width<BothPanesWidth);
         bool railChanged=_railCollapsed!=compact;
         _railCollapsed=compact;
         // All three rows share the same outer edges regardless of the open
@@ -64,18 +65,19 @@ public partial class MainWindow
         // The middle column fills the frame. Scale its spacing from the
         // default 1240-wide window so the gaps beside the panes stay bounded.
         double gutter=Math.Round(Math.Clamp(26+(width-1240)*.04,16,56));
-        double rail=locked?0:compact?72:Math.Round(Math.Clamp(230+(width-1720)/20,230,272));
+        double rail=locked || LocalOnly?0:compact?72:Math.Round(Math.Clamp(230+(width-1720)/20,230,272));
         double inspector=showPanel?Math.Round(Math.Clamp(width/6,width<980?232:260,352)):0;
         SidebarColumn.Width=new GridLength(rail);
-        Sidebar.Visibility=RailToggle.Visibility=NowToggle.Visibility=locked?Visibility.Collapsed:Visibility.Visible;
+        Sidebar.Visibility=RailToggle.Visibility=locked || LocalOnly?Visibility.Collapsed:Visibility.Visible;
+        NowToggle.Visibility=canShowPanel?Visibility.Visible:Visibility.Collapsed;
         InspectorColumn.Width=new GridLength(inspector);
         bool changed=showPanel!=(NowPanel.Visibility==Visibility.Visible);
         NowPanel.Visibility=showPanel?Visibility.Visible:Visibility.Collapsed;
         if(changed && _page==Page.Home)FitHeading();
         Body.Margin=new Thickness(gutter,width<1040?12:width<1390?17:23,gutter,12);
         Wordmark.Visibility=compact && !locked?Visibility.Collapsed:Visibility.Visible;
-        BrandColumn.Width=new GridLength(locked?200:compact?88:rail);
-        BrandButton.Margin=new Thickness(compact?10:16,0,0,0);
+        BrandColumn.Width=new GridLength(LocalOnly?gutter+98:locked?200:compact?88:rail);
+        BrandButton.Margin=new Thickness(LocalOnly?gutter:compact?10:16,0,0,0);
         // Keep the content and toolbar together even on 32:9. The caption
         // buttons remain at the true right edge for the entire monitor.
         HeaderContent.Margin=new Thickness(inset,0,9,0);
@@ -88,7 +90,7 @@ public partial class MainWindow
         FitAccountNames();
         var reserved=BrandColumn.Width.Value+78+Math.Max(AccountBtn.MinWidth,account)+9+36+79+127+9+54;
         var search=Math.Min(Math.Clamp(width*.255,233,324),Math.Max(142,width-inset-captionGap-reserved));
-        SearchColumn.Width=new GridLength(locked?0:Math.Floor(search));
+        SearchColumn.Width=new GridLength(locked || LocalOnly?0:Math.Floor(search));
         var playerGutter=width<1040?16:22;
         PlayerContent.MaxWidth=frameLimit-2*playerGutter;
         PlayerContent.Margin=new Thickness(edge+playerGutter,0,edge+playerGutter,0);
@@ -97,9 +99,10 @@ public partial class MainWindow
         // while the optional game link is waiting for a connection.
         _playerSideWidth=Math.Max(minimum,(width-2*(edge+playerGutter))/3.4);
         FitOutputStatus();
-        // Constrain the text itself so WPF trims it before measuring the
-        // adjacent buttons. The cover, margins and two buttons use 146 DIP.
-        FooterMetadata.MaxWidth=width>=1320?222:Math.Clamp(minimum-146,150,222);
+        // Cover and margins take 78 DIP. In local mode only the queue
+        // action is present, and even that disappears when nothing is playing.
+        double reserve=LocalOnly?(_current?.IsLocal==true?110:78):146;
+        FooterMetadata.MaxWidth=width>=1320?222:Math.Clamp(minimum-reserve,150,222);
         PlayerContent.ColumnDefinitions[0].MinWidth=PlayerContent.ColumnDefinitions[2].MinWidth=minimum;
         UpdatePanelButtons();
         if(railChanged)RefreshSidebar();

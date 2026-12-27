@@ -51,7 +51,7 @@ public partial class MainWindow
 
     // Keep ordinary playlists opened from Radio, but skip game-only copies
     // and the station manager when traversing history in music-only mode.
-    private bool CanRevisit(Visit visit) => GameIntegrationEnabled ||
+    private bool CanRevisit(Visit visit) => LocalOnly ? visit.Page is Page.LocalFiles or Page.Stations or Page.Queue or Page.Settings : GameIntegrationEnabled ||
         visit.Page != Page.Stations && !(visit.Playlist is { Kind: ListKind.Mixer } mix && IsRadioCopy(mix.Id));
 
     private bool HistoryIsCurrent()
@@ -84,7 +84,7 @@ public partial class MainWindow
     {
         Page.Library => _libraryScroll,
         Page.Search => FindScroll(_searchBody),
-        Page.Playlist or Page.History or Page.Queue => FindScroll(_trackList),
+        Page.Playlist or Page.LocalFiles or Page.History or Page.Queue => FindScroll(_trackList),
         Page.Artist => FindScroll(OtherView.Content as DependencyObject),
         Page.Stations or Page.Settings => FindScroll(OtherView.Content as DependencyObject),
         _ => null

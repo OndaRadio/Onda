@@ -249,6 +249,12 @@ public partial class MainWindow
         RefreshSidebar();
         RefreshHistoryButtons();
         _accountName=_companionName=null;
+        if(LocalOnly)
+        {
+            AccountBtn.IsEnabled=false;
+            AccountBtn.Content=AccountBtn.ToolTip=null;
+            return;
+        }
         AccountBtn.IsEnabled=!_restoringProfile;
         if(_api.SignedIn && _api.User!=null)
         {
@@ -303,6 +309,7 @@ public partial class MainWindow
     }
     private void Account()
     {
+        if(LocalOnly)return;
         if(_restoringProfile){Notify(Loc.T("Loading"));return;}
         if(_tidalConnecting){Notify(Loc.T("LoadingTidalLibrary"));return;}
         if(_spotifyConnecting){Notify(Loc.T("LoadingSpotifyLibrary"));return;}
@@ -793,6 +800,31 @@ public partial class MainWindow
         panel.SizeChanged+=(_,e)=>{if(e.WidthChanged)FitSettings(e.NewSize.Width);};
         FitSettings(Body.ActualWidth-24);
         AddLauncherSettings(left);
+        if(!LocalOnly)AddStreamingSettings(left,right);
+        Section(right,Loc.T("Shortcuts"),first:LocalOnly);
+        void Shortcut(string key,string caption)
+        {
+            var k=GridOf("* auto").Spaced(0,7).Put(right);
+            Text(caption,13,"Muted",500).Put(k);Text(key,12.5,"Text",550).Put(k,1);
+        }
+        if(LocalOnly)Shortcut(Loc.T("CtrlK")+"  /  "+Loc.T("FilterKeys"),Loc.T("FindATrack"));
+        else
+        {
+            Shortcut(Loc.T("CtrlK"),Loc.T("Search"));
+            Shortcut(Loc.T("FilterKeys"),Loc.T("FilterPlaylist"));
+        }
+        Shortcut("Ctrl + O",Loc.T("LocalAddFiles"));
+        Shortcut(Loc.T("SpaceKey"),Loc.T("PlayOrPause"));
+        Shortcut("←  /  →",Loc.T("Volume"));
+        Shortcut(Loc.T("PreviousNextKeys"),Loc.T("PreviousOrNext"));
+        Shortcut(Loc.T("CtrlL"),Loc.T(LocalOnly?"LocalFiles":"Library"));
+        Shortcut(Loc.T("CtrlM"),Loc.T("MiniPlayer"));
+        Shortcut("Esc",Loc.T("Back"));
+        Scroll(panel).Put(g,0,1);
+    }
+
+    private void AddStreamingSettings(Panel left,Panel right)
+    {
         if(NeedsTidalAccess)
         {
             Section(left,Loc.T("PersonalTidal"));
@@ -858,13 +890,6 @@ public partial class MainWindow
             Setting(Loc.T("RadioMixerConnection"),secured?(Store.SiteProfile?Loc.T("GameConnectionDescription"):Loc.T("ProtectedServiceWithShortPlaybackSessions")):Loc.T("RadioAuthDescription"),
                 secured?Icon("shield-check",21,"Signal"):ActionButton(Loc.T("Check"),TryGateway,"shield-check")).Put(right);
         }
-        Section(right,Loc.T("Shortcuts"));
-        foreach(var (key,caption) in new[]{(Loc.T("CtrlK"),Loc.T("Search")),(Loc.T("FilterKeys"),Loc.T("FilterPlaylist")),(Loc.T("SpaceKey"),Loc.T("PlayOrPause")),("←  /  →",Loc.T("Volume")),(Loc.T("PreviousNextKeys"),Loc.T("PreviousOrNext")),(Loc.T("CtrlL"),Loc.T("Library")),(Loc.T("CtrlM"),Loc.T("MiniPlayer")),("Esc",Loc.T("Back"))})
-        {
-            var k=GridOf("* auto").Spaced(0,7).Put(right);
-            Text(caption,13,"Muted",500).Put(k);Text(key,12.5,"Text",550).Put(k,1);
-        }
-        Scroll(panel).Put(g,0,1);
     }
 
     private void AddGameConnectionSettings(Panel left)
@@ -902,6 +927,7 @@ public partial class MainWindow
             : ActionButton(Loc.T("WaitForGameAction"),ToggleWaitForGame,"clock");
         waitBtn.IsEnabled=_waitingForGame || (!_attachingGame && !_link.Connected);
         Setting(Loc.T("DirectConnectTitle"),_directConnectNote,H(connectNowBtn,waitBtn.Spaced(8))).Put(left);
+        if(LocalOnly)return;
         Setting(Loc.T("MainStationName"),Store.MainStation,ActionButton(Loc.T("Edit"),()=>Prompt(Loc.T("StationName"),Loc.T("NameShownOnTheRadioWheel"),Store.MainStation,Loc.T("Save"),value=>{
             Store.SaveConfig(c=>c["station_name"]=value);SettingsPage();ShowStations();Notify(Loc.T("NameSavedForTheNextLaunch"));
         },42),"pencil")).Put(left);
@@ -925,6 +951,7 @@ public partial class MainWindow
         var flags=new[]{("dynamic_chaining",Loc.T("DynamicMix"),Loc.T("DynamicMixDescription")),("hide_vanilla_stations",Loc.T("MyStationsOnly"),Loc.T("HideOtherStations")),("interior_ambient_radio",Loc.T("IndoorRadio"),Loc.T("IndoorRadioHint")),("club_ambient_radio",Loc.T("ClubRadio"),Loc.T("ClubRadioHint"))};
         foreach(var (key,title,note) in flags)
         {
+            if(LocalOnly && key=="dynamic_chaining")continue;
             var toggle=Toggle(Store.Get(key,true),v=>Safe(()=>{Store.SaveConfig(c=>c[key]=v);Notify(Loc.T("SettingSavedForTheNextLaunch"));}),title);
             Setting(title,note,toggle).Put(left);
         }
@@ -933,17 +960,17 @@ public partial class MainWindow
     private void AddLauncherSettings(Panel launcher)
     {
         Section(launcher,Loc.T("Launcher"),true);
+        Setting(Loc.T("UsageMode"),Loc.T(LocalOnly?"LocalOnlyIntro":"UsageModeHint"),UsageModePicker()).Put(launcher);
         if(Store.PrivateProfile)
             Setting(Loc.T("PrivateProfile"),Loc.T("LocalSessionDescription"),Icon("lock-keyhole",19,"Muted")).Put(launcher);
-        else
+        else if(!LocalOnly || IsUpdateConfigured)
         {
             BuildUpdateStatusCard().Put(launcher);
             PaintUpdateCard();
             var automatic=Toggle(Store.Prefs.AutoUpdate,value=>{Store.Prefs.AutoUpdate=value;SaveSoon();},Loc.T("AutomaticUpdates"));
             Setting(Loc.T("AutomaticUpdates"),Loc.T("AutoUpdateDescription"),automatic).Put(launcher);
         }
-        Setting(Loc.T("UsageMode"),Loc.T("UsageModeHint"),UsageModePicker()).Put(launcher);
-        Setting(Loc.T("DiscordPresenceTitle"),Loc.T("DiscordPresenceDescription"),
+        Setting(Loc.T("DiscordPresenceTitle"),Loc.T(LocalOnly?"LocalDiscordDescription":"DiscordPresenceDescription"),
             Toggle(Store.Prefs.DiscordPresence,value=>{
                 Store.Prefs.DiscordPresence=value;
                 UpdateDiscordPresence();

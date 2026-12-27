@@ -270,7 +270,7 @@ public partial class MainWindow
             if(!drag.Grouped && drag.Selecting)table.Range(drag.First,drag.First);
             drag.Selecting=false;
             drag.Songs=drag.Grouped ? table.OrderedSelection() : [((TrackItem)table.Items[drag.First]).Item];
-            if(drag.Songs.Count==0){EndTrackGesture();return;}
+            if(drag.Songs.Count==0 || drag.Songs.Any(t=>t.IsLocal)){EndTrackGesture();return;}
             DragCountText.Text=drag.Songs.Count==1 ? Loc.T("DragOne") : Loc.F("DragMany",drag.Songs.Count);
             DragCount.FlowDirection=Loc.Direction;
             DragCover.Cover=drag.Songs[0].Cover;

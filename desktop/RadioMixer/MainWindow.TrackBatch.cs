@@ -18,6 +18,7 @@ public partial class MainWindow
 
     private void ChooseBatchPlaylist(List<Track> songs)
     {
+        if(songs.Any(t=>t.IsLocal)){EnqueueLocalSelection(songs);return;}
         var header=V();
         var rows=V();
         var scroll=Scroll(rows);
@@ -100,6 +101,7 @@ public partial class MainWindow
 
     private async Task AddTrackBatch(Mix destination,List<Track> songs)
     {
+        if(songs.Any(t=>t.IsLocal)){Notify(Loc.T("LocalOnDevice"));return;}
         if(destination.Kind==ListKind.SpotifyPlaylist){await AddTrackBatchToSpotifyAsync(destination,songs);return;}
         if(OwnedPlaylist(destination) is not {} list || !CanDropTracks(list))return;
         bool personal=list.Kind==ListKind.Personal;

@@ -7,7 +7,7 @@ internal sealed class TrackItem(Track item,int index,bool playing,bool saved=fal
     public int Index { get; private set; }=index;
     public bool Playing { get; private set; }=playing;
     public bool Saved { get; private set; }=saved;
-    public bool ShowHeart { get; private set; }=showHeart;
+    public bool ShowHeart { get; private set; }=showHeart && !item.IsLocal;
     public bool ShowDate { get; }=showDate;
     public string DateLabel=>Loc.AddedDate(Item.AddedAt);
     public string DateTip=>Loc.AddedDateTip(Item.AddedAt);
@@ -27,6 +27,7 @@ internal sealed class TrackItem(Track item,int index,bool playing,bool saved=fal
     }
     public void UpdateHeart(bool saved,bool showHeart)
     {
+        if(Item.IsLocal)showHeart=false;
         if(Saved!=saved)
         {
             Saved=saved;
@@ -38,7 +39,7 @@ internal sealed class TrackItem(Track item,int index,bool playing,bool saved=fal
             PropertyChanged?.Invoke(this,new(nameof(ShowHeart)));
         }
     }
-    public string Quality=>Format.Quality(Item.Quality) is {Length:>0} label ? label : "—";
+    public string Quality=>Item.IsLocal ? Item.Quality : Format.Quality(Item.Quality) is {Length:>0} label ? label : "—";
 }
 public partial class TrackRow: UserControl
 {
@@ -80,8 +81,18 @@ public partial class TrackRow: UserControl
         _bound=DataContext as TrackItem;
         if(_bound!=null)PropertyChangedEventManager.AddHandler(_bound,OnItemChanged,string.Empty);
         RowRoot.ShowDate=_bound?.ShowDate==true;
+        bool local=_bound?.Item.IsLocal==true;
+        bool missing=local && _bound!.Item.Unavailable;
+        RowRoot.Opacity=missing ? .52 : 1;
+        Add.IsEnabled=PlayTrack.IsEnabled=!missing;
+        if(missing)RowTitle.ToolTip=Loc.T("LocalTrackMissing");
+        else RowTitle.SetBinding(ToolTipProperty,"Item.Title");
+        Add.Content=Icon(local?"list-plus":"plus",18,"#9A9A9A");
+        Add.Tip(Loc.T(local?"LocalAddToQueue":"AddToPlaylist"));
+        System.Windows.Automation.AutomationProperties.SetName(Add,Loc.T(local?"LocalAddToQueue":"AddToPlaylist"));
         RowDate.Visibility=RowRoot.ShowDate?Visibility.Visible:Visibility.Collapsed;
         MetadataLinks.Artists(RowArtist,_bound?.Item,"",(credit,t)=>Host?.ShowArtist(credit,t),false);
+        if(missing)RowArtist.Text=Loc.T("LocalUnavailable");
         MetadataLinks.Album(RowAlbum,_bound?.Item,"",t=>Host?.ShowTrackAlbum(t),false);
         RenderHeart();
     }

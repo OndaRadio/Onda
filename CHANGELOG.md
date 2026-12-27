@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.0.0.75 — 2026-12-27
+
+### Added
+- **Local Music Library & Offline In-Game Radio (`Local files` / `Local files only` mode):**
+  - Play your own audio files (`MP3`, `FLAC`, `WAV`, `M4A`, `AAC`, `OGG`/`OGA`, `AIFF`/`AIF`, `WMA`) directly in ONDA and add them as an in-game radio station — works completely offline in **Local files only** mode (no Google account needed) as well as alongside streaming stations.
+  - Includes folder watching, automatic indexing, search/sorting, embedded cover art in the launcher, and full native 48 kHz Sinc resampling, soft-knee limiting, and real-time beat tracking in game.
+- **Offline In-Game Album Covers for Local Files:**
+  - Embedded cover art is extracted directly from local audio files (`MP3` ID3v2.2/2.3/2.4, `FLAC`, `M4A`/`MP4`, `OGG`/`Opus`, `WAV`/`AIFF` ID3 chunks, `WMA`/`ASF`) with zero server or network usage and rendered on the in-game radio wheel and HUD.
+  - Tracks without embedded artwork automatically reset to ONDA's default neon cover instead of keeping the previous song's artwork.
+- **Expanded Portal & Emulator Auto-Detection / Easy Install:**
+  - Added full detection, one-click `mods/` auto-loader setup, and launcher/helper exclusions for **Vodka Continued** (`vodka-continued.exe`), **PascalVODKA** (`vodka.exe` + `vodka-avx1.exe`), **VIctory Suspect** (`victory-suspect.exe` / `suspect.exe`), and **Coroq** (`coroq-engine.exe`).
+
+### Fixed
+- **Desktop shuffle from single-track search results:** fixed shuffle stopping after one track when starting playback from a filtered single-hit search; shuffle now automatically expands with the remaining tracks from the same playlist or local library.
+
 ## v1.0.0.74 — 2026-12-26
 
 ### Changed

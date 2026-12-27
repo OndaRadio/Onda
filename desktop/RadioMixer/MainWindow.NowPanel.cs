@@ -22,7 +22,8 @@ public partial class MainWindow
         }
     }
 
-    private bool CanStartUpcoming=>DesktopPlayback && !GameAudio && (!Store.RequiresProfile || _api.SignedIn);
+    private bool CanStartUpcoming=>CanPlayOnDesktop(_current) && !GameAudio &&
+        (_current?.IsLocal==true || !Store.RequiresProfile || _api.SignedIn);
 
     // Polling playback must stay independent of the size of the library.
     private int UpcomingKey(int limit)
@@ -262,7 +263,7 @@ public partial class MainWindow
             var placeholder=V(Logo(42,"Muted"),label);
             placeholder.VerticalAlignment=VerticalAlignment.Center;
             pane.Cover=Card(placeholder,7,"Panel").Put(pane.Root,0,1);
-            if(!tuning)ActionButton(Loc.T("FindATrack"),()=>SearchBox.Focus(),"search","Input",35)
+            if(!tuning && !LocalOnly)ActionButton(Loc.T("FindATrack"),FocusTrackSearch,"search","Input",35)
                 .Spaced(0,12).Put(pane.Root,0,2);
         }
         AutomationProperties.SetAutomationId(pane.Cover,"NowCover");
@@ -277,7 +278,7 @@ public partial class MainWindow
     private void RefreshNowList(NowDisplay pane,int limit)
     {
         bool hasNext=UpcomingCount>0;
-        bool offerHistory=!hasNext && _page!=Page.History;
+        bool offerHistory=!LocalOnly && !hasNext && _page!=Page.History;
         var key=new HashCode();
         key.Add(UpcomingKey(limit));
         key.Add(_availabilityRevision);

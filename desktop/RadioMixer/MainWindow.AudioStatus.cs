@@ -42,6 +42,7 @@ public partial class MainWindow
 
     private async Task ReportGameAudioIssue(long id)
     {
+        if(_link.Current?.StationId==LocalStationId){Notify(Loc.T("LocalReadFailed"));return;}
         string generic=Loc.T("GamePlaybackFailed");
         var api=_api;
         var user=api.User;

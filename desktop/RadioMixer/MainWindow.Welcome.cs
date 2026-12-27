@@ -8,7 +8,7 @@ public partial class MainWindow
 {
     private void UpdateWelcome()
     {
-        bool welcome=_page==Page.Home && Store.RequiresProfile && !_api.SignedIn && !_restoringProfile && !Store.InvalidConfig;
+        bool welcome=!LocalOnly && _page==Page.Home && Store.RequiresProfile && !_api.SignedIn && !_restoringProfile && !Store.InvalidConfig;
         if(Store.PrivateProfile)AccountBtn.Visibility=welcome?Visibility.Collapsed:Visibility.Visible;
         HomeView.Visibility=_page==Page.Home && !welcome?Visibility.Visible:Visibility.Collapsed;
         Welcome.Visibility=welcome?Visibility.Visible:Visibility.Collapsed;

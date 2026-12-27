@@ -25,8 +25,8 @@ internal sealed record SessionPlaylist(string Id, ListKind Kind, string Title, s
     }
 }
 
-// Desktop metadata only. Opening audio always goes through the current signed-in
-// profile. No media buffers, playback URLs or credentials belong in this file.
+// Desktop metadata only. Online audio uses the current profile. A local ID
+// must be rebound to the device's music index before it can be played.
 internal sealed record PlaybackSession(
     List<Track> Queue, int Index, long PositionMs, long DurationMs, bool Playing,
     bool Repeat, bool DjMix, long[]? OriginalOrder, SessionPlaylist? Source = null,
@@ -36,7 +36,9 @@ internal sealed record PlaybackSession(
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     int? SelectedSlot = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    long[]? RecentShuffleIds = null)
+    long[]? RecentShuffleIds = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    bool QueueTrimmed = false)
 {
     internal const int QueueLimit = 50_000;
     private const int FileLimit = 32_000_000;
@@ -53,11 +55,42 @@ internal sealed record PlaybackSession(
             session.RecentShuffleIds is { Length: > RecentShuffleLimit } ||
             session.DuplicateDates is { } dates && (session.OriginalOrder is not { } order ||
                 dates.Count > order.Length || dates.Keys.Any(i => i < 0 || i >= order.Length)) ||
-            session.Queue.Any(t => t is not { Id: > 0, Title: not null, Artist: not null, Album: not null,
-                Cover: not null, Quality: not null, Seconds: >= 0 and <= 86400 }) ||
+            session.Queue.Any(t => t is not { Title: not null, Artist: not null, Album: not null,
+                Cover: not null, Quality: not null, Seconds: >= 0 and <= 86400 } ||
+                t.Id <= 0 && (!Track.IsLocalId(t.Id) || !string.IsNullOrEmpty(t.SpotifyUri))) ||
             session.SelectedSlot is int slot && (session.OriginalOrder is not { } slots ||
                 slot < 0 || slot >= slots.Length || slots[slot] != session.Queue[session.Index].Id)) return null;
         return session.RepairLegacyShuffle();
+    }
+
+    // Trust only IDs from the saved queue. The index supplies the entire local
+    // row, including its path, artwork, availability and current metadata.
+    internal PlaybackSession? BindLocalTracks(List<Track> library)
+    {
+        var indexed = new Dictionary<long, Track>(library.Count);
+        foreach (var song in library)
+            if (song.IsLocal && Track.IsLocalId(song.Id) && !song.Unavailable)
+                indexed.TryAdd(song.Id, song);
+
+        var rows = new List<Track>(Queue.Count);
+        int cursor = 0;
+        for (int i = 0; i < Queue.Count; i++)
+        {
+            if (i == Index) cursor = rows.Count;
+            var row = Queue[i];
+            if (row.Id > 0) rows.Add(row);
+            else if (indexed.TryGetValue(row.Id, out var local))
+                rows.Add(local with { }); // Duplicate occurrences have independent cursors.
+        }
+        if (rows.Count == 0) return null;
+        if (cursor < rows.Count && rows[cursor].Id == Queue[Index].Id)
+            return this with { Queue = rows, Index = cursor };
+
+        // The bookmarked file disappeared. Select its successor paused without
+        // applying the previous track's time or shuffle occurrence to it.
+        cursor = Math.Min(cursor, rows.Count - 1);
+        return this with { Queue = rows, Index = cursor, SelectedSlot = null, Playing = false,
+            PositionMs = 0, DurationMs = rows[cursor].Seconds * 1000L };
     }
 
     // Older builds could save shuffle OFF with a single middle row pinned

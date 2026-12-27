@@ -29,6 +29,12 @@ public partial class MainWindow
     private void ShowCurrentTrack(Track song)
     {
         ExpandPlayer();
+        if(song.IsLocal)
+        {
+            if(_page!=Page.LocalFiles)Navigate(Page.LocalFiles);
+            RevealTrack(song);
+            return;
+        }
         if(_playbackOrigin is {} source && (!IsPlaybackSource(source) ||
             !GameIntegrationEnabled && source.Kind==ListKind.Mixer && IsRadioCopy(source.Id)))
         {

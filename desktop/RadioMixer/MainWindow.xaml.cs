@@ -45,7 +45,8 @@ public partial class MainWindow : Window
     internal MainWindow(Workspace store, RadioLink? link=null, bool isolated=false, bool? chooseUsageMode=null)
     {
         Store=store;_isolated=isolated;
-        _choosingUsageMode=chooseUsageMode ?? (!isolated && store.Prefs.GameIntegration==null);
+        _localMusic=new LocalMusicLibrary(store.Storage);
+        _choosingUsageMode=chooseUsageMode ?? (!isolated && !LocalOnly && store.Prefs.GameIntegration==null);
         if(GameIntegrationEnabled)_gameIntegration=CancellationTokenSource.CreateLinkedTokenSource(Life);
         _api=new MixerApi(store.ClientOrigin){SitePlayback=store.SiteProfile};
         _link=link??new RadioLink(store);
@@ -61,6 +62,7 @@ public partial class MainWindow : Window
         ApplyWindowLanguage();
         LocalizeWindowTitle();
         ConfigureWindowInput();
+        ConfigureLocalDrop();
         BrandMark.Content=Logo(26,"Text");
         GameMark.Content=Icon("gamepad-2",18,"Signal");
         BackButton.Content=Icon("chevron-left",19);
@@ -93,8 +95,8 @@ public partial class MainWindow : Window
             if(_signingIn)return;
             if(_api.ConsumeVersionRevoked() is {} revoked){HandleClientVersionRevoked(revoked);return;}
             if(_api.ConsumeExpiration()&&_api.SignedIn){Logout(true);return;}
-            if(GameIntegrationEnabled && _radioPoll.IsCompleted && !Store.LibraryOnly && (!Store.PrivateProfile || _api.SignedIn))
-                Run(()=>_radioPoll=_link.Poll(_api,GameIntegrationToken),true);
+            if(GameLinkEnabled && _radioPoll.IsCompleted && !Store.LibraryOnly && (!Store.PrivateProfile || _api.SignedIn))
+                Run(()=>_radioPoll=_link.Poll(_api,GameIntegrationToken,LocalOnly),true);
         };
         _save.Tick+=(_,_)=>PersistPreferencesAsync();
         _saveTidalCache.Tick+=(_,_)=>PersistTidalCacheAsync();
@@ -105,7 +107,7 @@ public partial class MainWindow : Window
         Activated+=(_,_)=>{if(!_choosingUsageMode)CheckCollections(true);};
         // The presence of a saved account affects only the first screen.
         // Playback and account operations still require a verified profile.
-        _restoringProfile=Store.RequiresProfile && !Store.PrivateProfile && !Store.InvalidConfig && File.Exists(Store.UserFile);
+        _restoringProfile=HasSavedProfile;
         _ready=true;
         if(_choosingUsageMode){ShowUsageChoice();return;}
         SetInitialLibrary();
@@ -121,17 +123,32 @@ public partial class MainWindow : Window
     {
         if(_launcherStarted || _shutting)return;
         _launcherStarted=true;
+        if(LocalOnly)Navigate(Page.LocalFiles);
+        if(!LocalOnly && GameIntegrationEnabled && OnWheel(LocalStationId))Run(()=>UpdateLocalFiles(automatic:true),true);
         RegisterGamePlugin();
         SetZoom(); RefreshNavigation(); RefitHome(); ShowStations(); ShowShelf(); NowPlaying(true);
-        if(Store.Warning!=null)Notify(Store.Warning);
-        _clock.Start();_poll.Start();_tidalSync.Start();_spotifySync.Start();
+        _clock.Start();_poll.Start();
         if(GameIntegrationEnabled)CheckGamePresence();
-        if(!_isolated)
-        {
-            StartStorageMaintenance();
-            Run(InitializeProfile);
-        }
+        StartMusicSession();
         StartLauncherUpdates();
+    }
+    private bool HasSavedProfile=>!LocalOnly && Store.RequiresProfile && !Store.PrivateProfile &&
+        !Store.InvalidConfig && File.Exists(Store.UserFile);
+    private bool _maintenanceStarted;
+    private void StartMusicSession()
+    {
+        if(!LocalOnly)
+        {
+            if(Store.Warning!=null)Notify(Store.Warning);
+            _tidalSync.Start();
+            _spotifySync.Start();
+            if(!_isolated && !_maintenanceStarted)
+            {
+                _maintenanceStarted=true;
+                StartStorageMaintenance();
+            }
+        }
+        if(!_isolated || (LocalOnly && CheckResumeInTest))Run(InitializeProfile);
     }
     private void StartStorageMaintenance()
     {
@@ -171,17 +188,34 @@ public partial class MainWindow : Window
             }
         });
     }
-    private void SetInitialLibrary()
+    private void SetInitialLibrary(bool keepDevicePlayback=false)
     {
         _stationData.Clear(); _library=[];
-        foreach(var pair in Store.Snapshot) _stationData[pair.Key]=pair.Value;
-        ClearPlaybackQueue();_offset=0;
+        _offset=0;
+        if(keepDevicePlayback)return;
+        ClearPlaybackQueue();
         _resumePoint=null;
+        if(LocalOnly)
+        {
+            _page=Page.LocalFiles;
+            _current=null;
+            _restoringProfile=false;
+            return;
+        }
+        foreach(var pair in Store.Snapshot) _stationData[pair.Key]=pair.Value;
         _current=Store.History.FirstOrDefault(IsTrackAvailable);
         if(_current==null && GameIntegrationEnabled)_current=_stationData.Values.SelectMany(m=>m.Tracks).FirstOrDefault(IsTrackAvailable);
     }
     private async Task InitializeProfile()
     {
+        // The local player needs no saved login, catalog or service configuration.
+        // Switching sources restores a paused bookmark, never unexpected audio.
+        bool launch=_sourceStartRevision==0;
+        if(LocalOnly)
+        {
+            if(_playRevision==_sourceStartRevision)await RestoreDesktopSession(autoPlay:launch);
+            return;
+        }
         if(Store.InvalidConfig)return;
         var api=_api;
         var revision=_profileRevision;
@@ -203,7 +237,7 @@ public partial class MainWindow : Window
         {
             try
             {
-                if(_playRevision==0)await RestoreDesktopSession(autoPlay:true);
+                if(_playRevision==_sourceStartRevision)await RestoreDesktopSession(autoPlay:launch);
             }
             finally
             {
@@ -248,6 +282,10 @@ public partial class MainWindow : Window
             RestoreLinkedLibrary();
             await Task.WhenAll(resume,LoadProfile(revision));
         }
+        catch(Exception ex) when(!Current() && ex is OperationCanceledException or ObjectDisposedException or HttpRequestException)
+        {
+            // A source change retired the previous profile while it was loading.
+        }
         finally
         {
             if(_pendingResume==startup)_pendingResume=null;
@@ -264,7 +302,7 @@ public partial class MainWindow : Window
         // ONDA Radio now supplies the Home excerpt and the empty search view.
         // Do not fetch favourites, the first playlist or nine individual tracks
         // just to fill the first screen while a saved queue is still loading.
-        if(GameIntegrationEnabled && _api.Personal && !_api.LibraryOnly && (!_api.UsesV2 || Store.LastStation!="DJ_MIXER"))
+        if(GameIntegrationEnabled && Store.LastStation!=LocalStationId && _api.Personal && !_api.LibraryOnly && (!_api.UsesV2 || Store.LastStation!="DJ_MIXER"))
             Run(()=>_api.PrepareStation(Store.LastStation,GameIntegrationToken),true);
         if(_api.UsesV2)return;
         if(GameIntegrationEnabled)await LoadStationDetails(revision,GameIntegrationToken);
@@ -274,7 +312,7 @@ public partial class MainWindow : Window
 
     private bool StationNeedsDetails(string id)
     {
-        if(!Format.MixerId(id))return false;
+        if(id==LocalStationId || !Format.MixerId(id))return false;
         if(!_stationData.TryGetValue(id,out var cur))return true;
         return cur.Total>0 && cur.Tracks.Count<cur.Total;
     }
@@ -375,7 +413,7 @@ public partial class MainWindow : Window
             }
 
             // Network pass: backfill remaining history tracks without touching off-screen shelf tiles.
-            foreach(var item in Store.History.Where(x=>x.Cover.Length==0).Take(80).ToList())
+            foreach(var item in Store.History.Where(x=>!x.IsLocal && x.Id>0 && x.Cover.Length==0).Take(80).ToList())
             {
                 if(_shutting||revision!=_profileRevision)break;
                 try
@@ -438,6 +476,7 @@ public partial class MainWindow : Window
     }
     private void CacheMix(Mix m)
     {
+        if(m.Id==LocalStationId || (m.Kind==ListKind.Local && m.Id=="local-files"))return;
         if(Store.Stations.Any(s=>s.Id==m.Id) || Store.IsStationDisabled(m.Id))_stationData[m.Id]=m;
         if(m.Kind is ListKind.Personal or ListKind.Favorites)
         {
@@ -464,6 +503,7 @@ public partial class MainWindow : Window
     private void ClosingApp(object? sender, CancelEventArgs args)
     {
         if(_shutting)return;
+        if(!CheckLocalImportBeforeClose()){args.Cancel=true;return;}
         if(!_closingAfterFolderFlush && HasPendingRemoteFolderWrites)
         {
             _closingAfterFolderFlush=true;
@@ -473,6 +513,7 @@ public partial class MainWindow : Window
             return;
         }
         _shutting=true;
+        _localWatcher?.Dispose();
         DisposeUpdaterState();
         _discordPresence?.Dispose();
         UpdateMediaKeys();
@@ -510,7 +551,7 @@ public partial class MainWindow : Window
     private void SaveSoon(){_save.Stop();_save.Start();}
     private void AddNav(string caption,Page page)
     {
-        var symbol=page switch {Page.Home=>"house",Page.Library=>"library",Page.Stations=>"radio",_=>"history"};
+        var symbol=page switch {Page.Home=>"house",Page.Library=>"library",Page.LocalFiles=>"file-music",Page.Stations=>"radio",_=>"history"};
         var row=GridOf("auto *");
         var icon=Card(Icon(symbol,19),0,"#00000000").SizeTo(44,36).Put(row);
         var title=Text(caption,14,"Muted",600).Spaced(1,0,8).Put(row,1);
@@ -523,6 +564,8 @@ public partial class MainWindow : Window
     }
     private void RefreshNavigation()
     {
+        foreach(var button in LocalNavigation.Children.OfType<Button>())
+            button.Background=Equals(button.Tag,_page)?BrushFor("Input"):Brushes.Transparent;
         RefreshSidebar();
         RefreshHistoryButtons();
         RefreshNowPanel();
@@ -535,6 +578,11 @@ public partial class MainWindow : Window
     private void NavigateCore(Page page, Mix? playlist)
     {
         if(_choosingUsageMode)return;
+        if(LocalOnly && page is not (Page.LocalFiles or Page.Stations or Page.Queue or Page.Settings))
+        {
+            page=Page.LocalFiles;
+            playlist=null;
+        }
         if(!GameIntegrationEnabled && page==Page.Stations)page=Page.Home;
         EndSidebarDrag();
         EndTrackGesture();
@@ -544,6 +592,7 @@ public partial class MainWindow : Window
         ExpandPlayer();
         EndDialog(); CancelView();
         _artistView=null;_albumReveal=null;_updateCard=null;
+        _refreshLocalStatus=null;_localStatus=null;
         _audioSummary=null;_queueLabel=null;_trackList=null;_playlistFilter=null;_appendPage=null;_retryPage=null;_visibleTracks=[];
         if(page!=Page.Library)_libraryScroll=null;
         if(page!=Page.Search){_searchBody=null;_searchHeading=null;_searchTracks=[];}
@@ -562,6 +611,7 @@ public partial class MainWindow : Window
         else switch(page)
         {
             case Page.Library: LibraryPage(); break;
+            case Page.LocalFiles: LocalFilesPage();break;
             case Page.Stations: StationsPage();break;
             case Page.Queue: QueuePage();break;
             case Page.History:HistoryPage();break;
@@ -680,9 +730,11 @@ public partial class MainWindow : Window
         }
         if(e.Key==Key.Escape){e.Handled=true;Back();FocusWindowHost();return;}
         if(Overlay.IsVisible)return;
-        if(ctrl && e.Key==Key.F && _page==Page.Playlist && _playlistFilter is {} local)
+        if(e.Key==Key.O && modifiers==ModifierKeys.Control && CanImportLocal)
+        {e.Handled=true;if(!isRepeat)ChooseLocalFiles();return;}
+        if(ctrl && (e.Key==Key.K || LocalOnly && e.Key==Key.F)){e.Handled=true;FocusTrackSearch();return;}
+        if(ctrl && e.Key==Key.F && _page is Page.Playlist or Page.LocalFiles && _playlistFilter is {} local)
         {e.Handled=true;local.Focus();local.SelectAll();return;}
-        if(ctrl && e.Key==Key.K){e.Handled=true;SearchBox.Focus();SearchBox.SelectAll();return;}
         if(Keyboard.FocusedElement is TextBox)return;
         if(AdjustVolumeKey(e,modifiers)){e.Handled=true;return;}
         switch(e.Key)

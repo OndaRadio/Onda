@@ -7,20 +7,26 @@ public partial class MainWindow
     private Task _radioPoll = Task.CompletedTask;
     internal bool CheckResumeInTest { get; init; }
 
-    private string? DesktopSessionFile => _api.CanStreamDesktop && _api.User?.Id is { Length: > 0 } id
-        ? Store.PlaybackFile(_api.Origin, id) : null;
-    private bool HasResumePoint => _resumePoint is { } mark && _current?.Id == mark.TrackId && DesktopPlayback && !GameAudio;
+    private string? DesktopSessionFile => !_api.SignedIn
+        ? Path.Combine(Store.Storage, "playback-local.json")
+        : _api.CanStreamDesktop && _api.User?.Id is { Length: > 0 } id ? Store.PlaybackFile(_api.Origin, id) : null;
+    private bool HasResumePoint => _resumePoint is { } mark && _current?.Id == mark.TrackId &&
+        CanPlayOnDesktop(_current) && !GameAudio;
 
     private void SaveDesktopSession()
     {
         if ((_isolated && !CheckResumeInTest) || DesktopSessionFile is not { } file) return;
+        bool localOnly = !_api.SignedIn;
+        // A logout or an unverified profile must not overwrite a guest's bookmark.
+        if (localOnly && _current is not { IsLocal: true }) return;
+        bool Keep(Track t) => t.IsLocal ? Track.IsLocalId(t.Id) : !localOnly && t.Id > 0;
         try
         {
-            if (GameAudio || _current is not { Id: > 0 } song ||
+            if (GameAudio || _current is not { } song || !Keep(song) ||
                 (!_player.Open && !HasResumePoint && _loadingAudio == null && !_failedSelection))
             {
                 // Closing while the profile is still being restored must not erase a valid save.
-                if (_playRevision > 0 || GameAudio) File.Delete(file);
+                if (_playRevision != _sourceStartRevision || GameAudio) File.Delete(file);
                 return;
             }
             bool playing = _player.IsPlaying || _loadingAudio != null;
@@ -54,12 +60,12 @@ public partial class MainWindow
                 index = Math.Clamp(index + 1, 0, queue.Count);
                 queue.Insert(index, song);
             }
-            if (queue.Any(t => t.Id <= 0))
+            if (queue.Any(t => !Keep(t)))
             {
                 int droppedBefore = 0;
                 for (int i = 0; i < index && i < queue.Count; i++)
-                    if (queue[i].Id <= 0) droppedBefore++;
-                queue.RemoveAll(t => t.Id <= 0);
+                    if (!Keep(queue[i])) droppedBefore++;
+                queue.RemoveAll(t => !Keep(t));
                 index = Math.Clamp(index - droppedBefore, 0, Math.Max(0, queue.Count - 1));
                 if (queue.Count == 0) { File.Delete(file); return; }
             }
@@ -70,7 +76,7 @@ public partial class MainWindow
                 index -= first;
             }
             var original = _originalOrder.Count > 0 && !_originalOrder.SequenceEqual(queue)
-                ? _originalOrder.Where(t => t.Id > 0).Take(PlaybackSession.QueueLimit).ToArray() : null;
+                ? _originalOrder.Where(Keep).Take(PlaybackSession.QueueLimit).ToArray() : null;
             int? selectedSlot = null;
             if (original != null && _queueIndex >= 0 && _queueIndex < _queue.Count &&
                 _queue[_queueIndex].Id == queue[index].Id)
@@ -80,11 +86,17 @@ public partial class MainWindow
                 if (slot >= 0 && original.Any(t => !ReferenceEquals(t, active) &&
                     t.Id == active.Id && t.AddedAt == active.AddedAt)) selectedSlot = slot;
             }
-            new PlaybackSession(queue, index, position, duration, playing, _repeat, _playingDjMix,
+            // Persist only references to device files. Do this after matching
+            // duplicate occurrences, while the original object identities exist.
+            for (int i = 0; i < queue.Count; i++)
+                if (queue[i].IsLocal) queue[i] = new Track(queue[i].Id, "", "");
+            var source = SessionPlaylist.Capture(_playbackOrigin, _playbackFavoritesAccount);
+            new PlaybackSession(queue, index, position, duration, playing, _repeat, !localOnly && _playingDjMix,
                 original?.Select(t => t.Id).ToArray(),
-                SessionPlaylist.Capture(_playbackOrigin, _playbackFavoritesAccount), _followingPlaylist?.Pages ?? _pendingPages,
+                localOnly && source is not { Kind: ListKind.Local, Id: "local-files" } ? null : source,
+                localOnly ? null : _followingPlaylist?.Pages ?? _pendingPages,
                 DesktopShuffle, PlaybackSession.CaptureDuplicateDates(original), selectedSlot,
-                CaptureRecentShuffleIds()).Write(file);
+                localOnly ? null : CaptureRecentShuffleIds(), _queueTrimmed).Write(file);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
         {
@@ -104,13 +116,13 @@ public partial class MainWindow
     // A user can press Play as soon as the window is painted, while the
     // account and saved queue are still loading. Defer that transport command
     // only. Choosing a different song immediately cancels restoration.
-    private sealed record PreparedQueue(PlaybackSession Session, List<Track> Order, Mix? Source);
+    private sealed record PreparedQueue(PlaybackSession Session, List<Track> Order, Mix? Source, List<Track>? LocalTracks);
     private sealed class PendingResume
     {
         internal int? Step;
         private (string File, Task<PreparedQueue?> Read)? _queue;
 
-        internal Task<PreparedQueue?> Prepare(string file, CancellationToken lifetime)
+        internal Task<PreparedQueue?> Prepare(string file, CancellationToken lifetime, LocalMusicLibrary localMusic, bool localOnly)
         {
             if (_queue is { } queued && queued.File == file) return queued.Read;
             // The queue can contain 50,000 rows. Build the duplicate-aware
@@ -119,8 +131,21 @@ public partial class MainWindow
             {
                 if (lifetime.IsCancellationRequested || PlaybackSession.Read(file) is not { } saved ||
                     lifetime.IsCancellationRequested) return null;
+                if (localOnly)
+                {
+                    if (saved.Queue.Any(t => !Track.IsLocalId(t.Id))) return null;
+                    saved = saved with { DjMix = false, More = null, RecentShuffleIds = null,
+                        Source = saved.Source is { Kind: ListKind.Local, Id: "local-files" } ? saved.Source : null };
+                }
+                List<Track>? localTracks = null;
+                if (localOnly || saved.Queue.Any(t => Track.IsLocalId(t.Id)))
+                {
+                    localTracks = localMusic.LoadCached();
+                    if (lifetime.IsCancellationRequested || saved.BindLocalTracks(localTracks) is not { } bound) return null;
+                    saved = bound;
+                }
                 var order = saved.RestoreOriginalOrder();
-                return new PreparedQueue(saved, order, saved.Source?.Restore(order));
+                return new PreparedQueue(saved, order, saved.Source?.Restore(order), localTracks);
             });
             _queue = (file, read);
             return read;
@@ -136,7 +161,7 @@ public partial class MainWindow
             string.IsNullOrEmpty(login.Endpoint) ||
             (login.Endpoint != Endpoints.Existing && login.Endpoint != Endpoints.Protected) ||
             login.Endpoint != _api.Origin || login.User is not { Id.Length: > 0 }) return;
-        _ = pending.Prepare(Store.PlaybackFile(login.Endpoint, login.User.Id), Life);
+        _ = pending.Prepare(Store.PlaybackFile(login.Endpoint, login.User.Id), Life, _localMusic, localOnly: false);
     }
 
     private bool WaitForQueue(int step)
@@ -155,14 +180,14 @@ public partial class MainWindow
             _pendingResume != pending || _player.Open || _loadingAudio != null || GameAudio || file != DesktopSessionFile;
         try
         {
-            var prepared = await pending.Prepare(file, Life);
+            var prepared = await pending.Prepare(file, Life, _localMusic, localOnly: !_api.SignedIn);
             if (Interrupted() || (prepared == null && pending.Step == null)) return;
 
             // Do not open desktop audio over an existing game.
             bool resume = autoPlay && prepared?.Session.Playing == true;
-            if (GameIntegrationEnabled && (pending.Step != null || resume) && (!_isolated || CheckResumeInTest))
+            if (GameLinkEnabled && (pending.Step != null || resume) && (!_isolated || CheckResumeInTest))
             {
-                if (_radioPoll.IsCompleted) _radioPoll = _link.Poll(_api, GameIntegrationToken);
+                if (_radioPoll.IsCompleted) _radioPoll = _link.Poll(_api, GameIntegrationToken, LocalOnly);
                 await _radioPoll;
                 if (Interrupted()) return;
             }
@@ -171,6 +196,7 @@ public partial class MainWindow
             if (prepared != null)
             {
                 var saved = prepared.Session;
+                if (prepared.LocalTracks != null) AdoptCachedLocalTracks(prepared.LocalTracks);
                 StopFollowingPlaylist();
                 _queue = saved.Queue;
                 _queueIndex = saved.Index;
@@ -178,6 +204,7 @@ public partial class MainWindow
                 _originalOrder = prepared.Order;
                 _repeat = saved.Repeat;
                 SetPlaybackOrigin(prepared.Source, saved.DjMix);
+                _queueTrimmed = saved.QueueTrimmed || (saved.Queue.Count == 1 && saved.OriginalOrder is { Length: > 1 });
                 // A legacy save without account information remains playable
                 // as recorded. Do not assign it to whoever is linked today.
                 if (prepared.Source?.Kind is ListKind.Favorites or ListKind.SpotifyFavorites)
@@ -205,6 +232,7 @@ public partial class MainWindow
                     };
                     if (latest != null) RefreshPlayingPlaylist(latest);
                 }
+                CompleteSingleShuffle();
                 UpdateOrder();
                 if (_page == Models.Page.Queue) QueuePage();
             }

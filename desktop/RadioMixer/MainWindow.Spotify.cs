@@ -2525,6 +2525,7 @@ public partial class MainWindow
 
     private async Task<(SpotifyTrackInfo? Info, string Uri)> ResolveSpotifyIdentityAsync(Track track, SpotifyClient client, CancellationToken ct)
     {
+        if(track.IsLocal)return (null,"");
         if (!string.IsNullOrEmpty(track.SpotifyUri))
         {
             var found = FindSpotifyTrackInfo(track);
