@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.0.0.76 — 2026-12-28
+
+### Fixed
+- **Full compatibility with Larp More Better (LMB `v0.9.x` Moonshot / `v0.8.x`) & LarpCity (`v1.4.0`):**
+  - Added prologue-safe body AOB fallbacks and atomic `E9`/`FF 25` detour chaining in `RadioPlugin.dll` so ONDA coexists cleanly with LMB `v0.9.x`'s baked native `larp.exe` detours (`FindTextEntry` / `GrcTex_Create`) and LarpCity `v1.4.0`'s `titletext` hook — restoring both the in-game custom radio wheel and dynamic album cover art.
+  - Added full host detection, auto-load `mods/` setup, and non-game launcher/tool exclusions for **Larp More Better** (`larp.exe`, `larp-znver5.exe`, `larp-alderlake.exe`, `Native-VI.exe`, `larp-convert.exe`, `larp-baker.exe`, `larp-shader-baker.exe`, `scarlett-gut.exe`) and **LarpCity** (`larp.exe`, `larpcity-launcher.exe`).
+  - Fixed portal `mods/` folder resolution on LMB & LarpCity so one-click install always targets `<portal-root>\mods\` (avoiding VISE's `.asi`-only `bin\plugins\` folder and remaining valid across LMB `v0.8.x` → `v0.9.x` upgrades).
+
 ## v1.0.0.75 — 2026-12-27
 
 ### Added

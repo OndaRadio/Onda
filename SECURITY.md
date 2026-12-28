@@ -6,8 +6,8 @@ Only the latest stable release of ONDA receives security updates:
 
 | Version | Supported |
 |---|---|
-| `1.0.0.75` (latest) | Yes |
-| `< 1.0.0.75` | No (upgrade to `1.0.0.75`) |
+| `1.0.0.76` (latest) | Yes |
+| `< 1.0.0.76` | No (upgrade to `1.0.0.76`) |
 
 ## Scope
 
@@ -23,7 +23,7 @@ Instead, report vulnerabilities privately using **GitHub Security Advisories** (
 
 Please include:
 
-- Affected version (for example `1.0.0.75`, open-source build or official `ONDA-Windows-x64.zip` release)
+- Affected version (for example `1.0.0.76`, open-source build or official `ONDA-Windows-x64.zip` release)
 - Affected component (desktop launcher, local OAuth flow, updater, named-pipe IPC, external playlist importer, native component, or service endpoint)
 - Clear reproduction steps or a minimal proof of concept
 - Assessed impact and any suggested mitigation

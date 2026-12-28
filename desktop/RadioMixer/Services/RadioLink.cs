@@ -92,13 +92,13 @@ internal sealed class RadioLink : IDisposable
     public event Action<string>? Unavailable;
 
     private static readonly HashSet<string> Hosts = new(StringComparer.OrdinalIgnoreCase)
-        { "larp", "darner", "vodka", "vodka-avx1", "vodka-continued", "tequila", "victory", "victory-suspect", "suspect", "xcl", "foxhound", "kelvaroq", "coroq-engine", "game_scarlett_master" };
+        { "larp", "larp-znver5", "larp-alderlake", "native-vi", "darner", "vodka", "vodka-avx1", "vodka-continued", "tequila", "victory", "victory-suspect", "suspect", "xcl", "foxhound", "kelvaroq", "coroq-engine", "game_scarlett_master" };
 
     private static readonly HashSet<string> SelfToolNames = new(StringComparer.OrdinalIgnoreCase)
         { "onda", "radiomixer", "radioinjector" };
 
     private static readonly HashSet<string> NonGameLauncherNames = new(StringComparer.OrdinalIgnoreCase)
-        { "tequila-launcher", "vodka-launcher", "vodka-setup", "vodka-continued-launcher", "vodka-continued-setup", "meshemu-conv", "larp-launcher", "victory-suspect-launcher", "coroq", "coroq-desktop", "coroq-cli", "coroq-watch", "coroqsetup", "onda", "radiomixer", "radioinjector" };
+        { "tequila-launcher", "vodka-launcher", "vodka-setup", "vodka-continued-launcher", "vodka-continued-setup", "meshemu-conv", "larp-launcher", "larpcity-launcher", "larp-convert", "larp-baker", "larp-shader-baker", "scarlett-gut", "native-vi-convert", "native-vi-baker", "victory-suspect-launcher", "coroq", "coroq-desktop", "coroq-cli", "coroq-watch", "coroqsetup", "onda", "radiomixer", "radioinjector" };
 
     internal static readonly string ExpectedPluginSha256 =
         typeof(RadioLink).Assembly

@@ -1767,6 +1767,40 @@ internal sealed class Workspace
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { }
     }
 
+    private static bool HasLarpExecutableInDir(string dir) =>
+        File.Exists(Path.Combine(dir, "larp.exe")) ||
+        File.Exists(Path.Combine(dir, "larp-znver5.exe")) ||
+        File.Exists(Path.Combine(dir, "larp-alderlake.exe")) ||
+        File.Exists(Path.Combine(dir, "Native-VI.exe"));
+
+    private static bool HasLarpRootMarkers(string dir) =>
+        HasLarpExecutableInDir(dir) ||
+        File.Exists(Path.Combine(dir, "larp-launcher.exe")) ||
+        File.Exists(Path.Combine(dir, "larpcity-launcher.exe")) ||
+        File.Exists(Path.Combine(dir, "lmb.toml")) ||
+        File.Exists(Path.Combine(dir, "larp-manifest.json"));
+
+    private static bool IsLarpInstallDir(string dir, out string larpRoot)
+    {
+        larpRoot = dir;
+        string leaf = Path.GetFileName(dir);
+        if (leaf.Equals("bin", StringComparison.OrdinalIgnoreCase))
+        {
+            string? parent = Path.GetDirectoryName(dir);
+            if (!string.IsNullOrEmpty(parent) && (HasLarpRootMarkers(parent) || HasLarpExecutableInDir(dir)))
+            {
+                larpRoot = Path.TrimEndingDirectorySeparator(parent);
+                return true;
+            }
+        }
+        if (HasLarpRootMarkers(dir) || HasLarpExecutableInDir(Path.Combine(dir, "bin")))
+        {
+            larpRoot = dir;
+            return true;
+        }
+        return false;
+    }
+
     public bool HasAutoLoadFolderHint(string selectedPath)
     {
         try
@@ -1792,7 +1826,7 @@ internal sealed class Workspace
                 Directory.Exists(Path.Combine(dir, "asi")))
                 return true;
 
-            // Tequila, Vodka, PascalVODKA, Vodka Continued, VIctory Suspect and Coroq auto-load mods/ even when the mods folder is created during installation.
+            // Tequila, Vodka, PascalVODKA, Vodka Continued, LARP (LMB / LarpCity), VIctory Suspect and Coroq auto-load mods/ even when the mods folder is created during installation.
             if (File.Exists(Path.Combine(dir, "tequila.exe")) ||
                 File.Exists(Path.Combine(dir, "vodka.exe")) ||
                 File.Exists(Path.Combine(dir, "vodka-avx1.exe")) ||
@@ -1801,7 +1835,8 @@ internal sealed class Workspace
                 File.Exists(Path.Combine(dir, "suspect.exe")) ||
                 File.Exists(Path.Combine(dir, "coroq-engine.exe")) ||
                 File.Exists(Path.Combine(dir, "bin", "victory-suspect.exe")) ||
-                File.Exists(Path.Combine(dir, "bin", "coroq-engine.exe")))
+                File.Exists(Path.Combine(dir, "bin", "coroq-engine.exe")) ||
+                IsLarpInstallDir(dir, out _))
                 return true;
 
             return false;
@@ -1826,11 +1861,27 @@ internal sealed class Workspace
 
         string leaf = Path.GetFileName(dir);
         string modsDir;
-        if (leaf.Equals("mods", StringComparison.OrdinalIgnoreCase) ||
-            leaf.Equals("plugins", StringComparison.OrdinalIgnoreCase) ||
-            leaf.Equals("asi", StringComparison.OrdinalIgnoreCase))
+        if (leaf.Equals("mods", StringComparison.OrdinalIgnoreCase))
         {
             modsDir = dir;
+        }
+        else if (leaf.Equals("plugins", StringComparison.OrdinalIgnoreCase) &&
+                 Path.GetDirectoryName(dir) is { Length: > 0 } pluginsParent &&
+                 IsLarpInstallDir(Path.TrimEndingDirectorySeparator(pluginsParent), out string larpRootFromPlugins))
+        {
+            // LMB / VISE bin\plugins\ only loads .asi plugins, never native .dll mods; route to <root>\mods\.
+            modsDir = Path.Combine(larpRootFromPlugins, "mods");
+        }
+        else if (leaf.Equals("plugins", StringComparison.OrdinalIgnoreCase) ||
+                 leaf.Equals("asi", StringComparison.OrdinalIgnoreCase))
+        {
+            modsDir = dir;
+        }
+        else if (IsLarpInstallDir(dir, out string larpRoot))
+        {
+            // LarpCity (bin\larp.exe), LMB v0.8 hosted (bin\larp*.exe) and LMB v0.9+ native (<root>\larp.exe)
+            // all auto-load <root>\mods\, avoiding VISE's .asi-only bin\plugins\ and surviving v0.8 -> v0.9 upgrades.
+            modsDir = Path.Combine(larpRoot, "mods");
         }
         else if (Directory.Exists(Path.Combine(dir, "mods")))
         {
@@ -1921,7 +1972,7 @@ internal sealed class Workspace
 
     internal static readonly string[] KnownPortalExecutables =
     [
-        "tequila.exe", "vodka.exe", "vodka-avx1.exe", "vodka-continued.exe", "larp.exe", "darner.exe",
+        "tequila.exe", "vodka.exe", "vodka-avx1.exe", "vodka-continued.exe", "larp.exe", "larp-znver5.exe", "larp-alderlake.exe", "Native-VI.exe", "darner.exe",
         "victory.exe", "victory-suspect.exe", "suspect.exe",
         "xcl.exe", "foxhound.exe", "kelvaroq.exe", "coroq-engine.exe",
         "game_scarlett_master.exe"
@@ -1942,6 +1993,31 @@ internal sealed class Workspace
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { }
         }
+        if (lower is "larp" or "larp-znver5" or "larp-alderlake" or "native-vi")
+        {
+            try
+            {
+                string? dir = Path.GetDirectoryName(exePathOrName);
+                if (!string.IsNullOrEmpty(dir) && Path.IsPathFullyQualified(dir))
+                {
+                    string? parent = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(dir));
+                    bool check(string name) => File.Exists(Path.Combine(dir, name)) ||
+                        (!string.IsNullOrEmpty(parent) && File.Exists(Path.Combine(parent, name)));
+                    if (check("lmb.toml") || check("larp-launcher.exe") || check("larp_hal.dll") || check("larp-manifest.json"))
+                    {
+                        return lower switch
+                        {
+                            "larp-znver5" => "Larp More Better (Zen 5)",
+                            "larp-alderlake" => "Larp More Better (Alder Lake)",
+                            _ => "Larp More Better"
+                        };
+                    }
+                    if (check("larpcity-launcher.exe"))
+                        return "LarpCity";
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { }
+        }
         return lower switch
         {
             "tequila" => "Tequila",
@@ -1949,6 +2025,9 @@ internal sealed class Workspace
             "vodka-avx1" => "PascalVODKA (AVX1)",
             "vodka-continued" => "Vodka Continued",
             "larp" => "LARP",
+            "larp-znver5" => "Larp More Better (Zen 5)",
+            "larp-alderlake" => "Larp More Better (Alder Lake)",
+            "native-vi" => "Larp More Better",
             "darner" => "Darner",
             "victory" => "Victory",
             "victory-suspect" or "suspect" => "VIctory Suspect",
@@ -2037,9 +2116,13 @@ internal sealed class Workspace
             if (!string.IsNullOrEmpty(portalDir) &&
                 (string.IsNullOrWhiteSpace(Prefs.VodkaModsPath) || !SafeDirectoryExists(Prefs.VodkaModsPath)))
             {
+                List<string> candidateDirs = [];
+                if (IsLarpInstallDir(portalDir, out string larpRoot))
+                    candidateDirs.Add(Path.Combine(larpRoot, "mods"));
                 foreach (string sub in new[] { "mods", "plugins", "asi" })
+                    candidateDirs.Add(Path.Combine(portalDir, sub));
+                foreach (string candidate in candidateDirs)
                 {
-                    string candidate = Path.Combine(portalDir, sub);
                     if (SafeDirectoryExists(candidate) && IsLoaderInstalledAt(candidate))
                     {
                         Prefs.VodkaModsPath = candidate;
@@ -2148,6 +2231,9 @@ internal sealed class Workspace
             TryAddFolder(Path.Combine(localAppData, "VODKA"));
             TryAddFolder(Path.Combine(localAppData, "PascalVODKA"));
             TryAddFolder(Path.Combine(localAppData, "Vodka Continued"));
+            TryAddFolder(Path.Combine(localAppData, "larp"));
+            TryAddFolder(Path.Combine(localAppData, "LarpMoreBetter"));
+            TryAddFolder(Path.Combine(localAppData, "LarpCity"));
             string suspectRoot = Path.Combine(localAppData, "VIctorySuspect");
             TryAddFolder(suspectRoot);
             string suspectEngines = Path.Combine(suspectRoot, "engines");
@@ -2191,6 +2277,8 @@ internal sealed class Workspace
                                 leaf.Contains("vodka", StringComparison.OrdinalIgnoreCase) ||
                                 leaf.Contains("pascal", StringComparison.OrdinalIgnoreCase) ||
                                 leaf.Contains("larp", StringComparison.OrdinalIgnoreCase) ||
+                                leaf.Contains("lmb", StringComparison.OrdinalIgnoreCase) ||
+                                leaf.Contains("native-vi", StringComparison.OrdinalIgnoreCase) ||
                                 leaf.Contains("darner", StringComparison.OrdinalIgnoreCase) ||
                                 leaf.Contains("suspect", StringComparison.OrdinalIgnoreCase) ||
                                 leaf.Contains("victory", StringComparison.OrdinalIgnoreCase) ||
@@ -2225,9 +2313,13 @@ internal sealed class Workspace
             string? gameDir = Path.GetDirectoryName(Prefs.GamePath);
             if (!string.IsNullOrEmpty(gameDir))
             {
+                List<string> candidateDirs = [];
+                if (IsLarpInstallDir(gameDir, out string larpRoot))
+                    candidateDirs.Add(Path.Combine(larpRoot, "mods"));
                 foreach (string sub in new[] { "mods", "plugins", "asi" })
+                    candidateDirs.Add(Path.Combine(gameDir, sub));
+                foreach (string autoMods in candidateDirs)
                 {
-                    string autoMods = Path.Combine(gameDir, sub);
                     if (SafeDirectoryExists(autoMods) && File.Exists(Path.Combine(autoMods, "OndaRadioLoader.dll")))
                     {
                         candidate = autoMods;

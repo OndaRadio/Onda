@@ -14,16 +14,16 @@
 3. Run **`ONDA.exe`** and sign in with **Google** (and optionally link **Spotify** or **TIDAL** from the **Account** menu).
 
 ### 2. Install the In-Game Mod
-Pick the option that matches your portal (**Vodka**, **Vodka Continued**, **PascalVODKA**, **VIctory Suspect**, **Coroq**, **Tequila**, **LARP**, **Darner**, **Victory**, **XCL**, **Foxhound**, **Kelvaroq**, etc.):
+Pick the option that matches your portal (**Larp More Better (LMB)**, **LarpCity**, **Vodka**, **Vodka Continued**, **PascalVODKA**, **VIctory Suspect**, **Coroq**, **Tequila**, **Darner**, **Victory**, **XCL**, **Foxhound**, **Kelvaroq**, etc.):
 
-- **Auto-detect / Install (Recommended — Vodka, Vodka Continued, PascalVODKA, VIctory Suspect, Coroq, Tequila & portals with a `mods` / `plugins` folder):**
+- **Auto-detect / Install (Recommended — Larp More Better (LMB), LarpCity, Vodka, Vodka Continued, PascalVODKA, VIctory Suspect, Coroq, Tequila & portals with a `mods` folder):**
   1. In ONDA, open **Settings → Game & radio → In-game plugin (Auto-loader)**.
   2. Click **Auto-detect** (or **Install** to pick your portal / `mods` folder manually). ONDA automatically installs `OndaRadioLoader.dll` and registers the path.
   3. Launch the game with `ONDA.exe` open — the radio connects automatically.
 - **Manual setup in Tequila launcher:**
   1. Open `ONDA.exe` at least once first so it registers its path.
   2. In Tequila, go to **Mods → Add mod** and select **only `OndaRadioLoader.dll`**.
-- **Direct connect (LARP, Darner & portals without a `mods` folder):**
+- **Direct connect (Darner & portals without a `mods` folder):**
   - **Game already running:** Click **Connect to game** in ONDA's bottom bar (or **Connect now** in **Settings → Game & radio**).
   - **Before launching:** Click **Wait for game** in **Settings**, then launch the game; ONDA connects automatically (up to 5 min wait).
 
