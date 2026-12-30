@@ -1,5 +1,28 @@
 # Changelog
 
+## v1.0.0.78 (Hotfix) — 2026-12-30
+
+### Added
+- **Windows Multimedia Controls (SMTC) & Bluetooth / Sony Sound Connect Support:**
+  - ONDA now registers natively with Windows 10/11 System Media Transport Controls (Quick Settings Media Controls, Lock Screen, Bluetooth AVRCP headsets, and companion apps such as **Sony Sound Connect**) across both desktop playback and linked in-game radio.
+  - Displays live title, artist, album/station, cover art (including embedded artwork from local files), and playback timeline, and responds to Play, Pause, Stop, Next, Previous, and timeline seek without hijacking global media keys from other apps.
+  - Automatically registers ONDA's Start Menu AppUserModelID identity (`ONDA.Desktop`) so Windows displays the **ONDA** name and app logo cleanly.
+- **Startup Home Update Prompt:**
+  - Shows a clean one-click update dialog on the Home screen as soon as a new version is detected or ready to install on launch.
+
+### Improved
+- **Redesigned Zero-Coloration In-Game Volume Normalization:**
+  - Replaced aggressive peak limiting with a transparent **Comfort-Zone (`-13.5` to `-8.5 LUFS`)** loudness engine using a dual sub-bass meter and 5-point local track pre-scanner.
+  - Preserves full punch and zero distortion on loud/bass-heavy/rebass tracks while lifting quiet tracks cleanly within the user's `volume_gain` ceiling.
+- **Smarter Multi-Field Search Ranking:**
+  - Properly ranks `"Artist Title"` and `"Title Artist"` queries, puts exact artist pages first in Top results alongside their most popular songs and albums, demotes karaoke/tribute/type-beat/slowed/cover noise unless explicitly requested, folds accents/punctuation/symbols (`dont`, `jayz`, `suicideboys`, `&`), and includes imported local files in global search.
+
+### Fixed
+- **In-Game Pause, Respawn & Portable Radio Desync:**
+  - Fixed pausing from the launcher while the game pause menu was open and dying/respawning causing `ONDA Radio` or vanilla radio to start unexpectedly instead of staying paused or honoring the user's preferred station.
+  - Fixed portable world radios falling back to slot 0 (`ONDA Radio`) instead of the user's preferred station, and automatically clears launcher pause + syncs playback state when turning a portable radio OFF and back ON in game.
+  - Improved launcher/game playback state synchronization (`Store.LastStation`, untuned track history protection, progress clock, and late metadata refresh).
+
 ## v1.0.0.77 — 2026-12-30
 
 ### Added

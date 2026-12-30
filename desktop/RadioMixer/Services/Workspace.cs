@@ -598,6 +598,16 @@ internal sealed class Workspace
         return ResolveFallbackStation(preferEnabledStation: true);
     }
 
+    internal void NoteActiveGameStation(string? stationId)
+    {
+        if (LibraryOnly || string.IsNullOrWhiteSpace(stationId)) return;
+        if (stationId == "DJ_MIXER" || Stations.Any(s => s.Id == stationId))
+        {
+            LastStation = stationId;
+            _lastStationExplicit = true;
+        }
+    }
+
     public void RefreshLast()
     {
         if (LibraryOnly) { LastStation = "DJ_MIXER"; _lastStationExplicit = false; return; }

@@ -577,7 +577,7 @@ public partial class MainWindow
             SpotifyLinked ? "Spotify · ONDA" :
             _api.SignedIn ? "ONDA" :
             GameIntegrationEnabled && Store.History.Any(t=>t.Id==song?.Id)?StationTitle(Store.LastStation):"";
-        var infoKey=$"{GameIntegrationEnabled}|{song?.Id}|{song?.Title}|{song?.Artist}|{song?.Cover}|{song?.Album}|{song?.AlbumId}|{song?.Seconds}|{status}|{station}|{live?.Quality}|{live?.SampleRate}|{live?.BitDepth}|{outputQuality}|{listening}|{live?.ManualQueue}|{_api.Personal}|{_api.SignedIn}|{TidalLinked}|{SpotifyLinked}|{_resolvingSpotifyAudio!=null}";
+        var infoKey=$"{GameIntegrationEnabled}|{song?.Id}|{song?.Title}|{song?.Artist}|{song?.Cover}|{song?.Album}|{song?.AlbumId}|{song?.Seconds}|{status}|{station}|{live?.Tuned}|{live?.StationId}|{live?.Quality}|{live?.SampleRate}|{live?.BitDepth}|{outputQuality}|{listening}|{live?.ManualQueue}|{_api.Personal}|{_api.SignedIn}|{TidalLinked}|{SpotifyLinked}|{_resolvingSpotifyAudio!=null}";
         if(force||_playedKey!=infoKey)
         {
             _playedKey=infoKey;

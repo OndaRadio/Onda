@@ -909,7 +909,7 @@ internal sealed partial class MixerApi : IDisposable
             var artist=entry.Get("artist").Or(entry.Get("item")).Or(entry);
             var credit=ArtistCredit.Parse(artist);
             if(credit.Id<=0 || credit.Name.Length==0)return null;
-            return new(credit,Format.AlbumSlug(artist.Str("picture")));
+            return new(credit,Format.AlbumSlug(artist.Str("picture")),Math.Clamp(artist.Num("popularity"),0,100));
         },ct,offset);
     }
 

@@ -11,6 +11,7 @@ public partial class MainWindow
 {
     private bool _checking;
     private bool _revokedModalOpen;
+    private string? _startupUpdatePromptedVersion;
     private int _signInSeq;
     private UpdateSnapshot _updateSnapshot = CreateFallbackUpdateSnapshot();
     private UpdateSnapshot? _pendingUpdateSnapshot;
@@ -1675,12 +1676,16 @@ public partial class MainWindow
                 RefreshUpdateUi();
             }
 
-            if (auto && EffectiveUpdatePhase() is UpdatePhase.ReadyToRestart or UpdatePhase.WaitingForGame)
+            if (auto && EffectiveUpdatePhase() is UpdatePhase.Available or UpdatePhase.ReadyToRestart or UpdatePhase.WaitingForGame)
             {
                 string targetTag = FormatVersionTag(_updateSnapshot.AvailableVersion);
-                Notify(EffectiveUpdatePhase() == UpdatePhase.WaitingForGame && targetTag.Length > 0
-                    ? Loc.F("UpdateWaitingGameHeadline", targetTag)
-                    : Loc.T("UpdateReadyRestartFromSettingsToInstall"));
+                if (EffectiveUpdatePhase() is UpdatePhase.ReadyToRestart or UpdatePhase.WaitingForGame)
+                {
+                    Notify(EffectiveUpdatePhase() == UpdatePhase.WaitingForGame && targetTag.Length > 0
+                        ? Loc.F("UpdateWaitingGameHeadline", targetTag)
+                        : Loc.T("UpdateReadyRestartFromSettingsToInstall"));
+                }
+                ShowStartupUpdatePrompt(targetTag);
             }
         }
         catch (OperationCanceledException) when (_shutting) { }
@@ -1698,6 +1703,48 @@ public partial class MainWindow
             _checking = false;
             if (!_shutting) RefreshUpdateUi();
         }
+    }
+
+    private void ShowStartupUpdatePrompt(string targetTag)
+    {
+        if (_isolated || _shutting || _choosingUsageMode || _revokedModalOpen || Overlay.IsVisible) return;
+        var phase = EffectiveUpdatePhase();
+        if (phase is not (UpdatePhase.Available or UpdatePhase.ReadyToRestart or UpdatePhase.WaitingForGame)) return;
+        string key = targetTag.Length > 0 ? targetTag : "pending";
+        if (string.Equals(_startupUpdatePromptedVersion, key, StringComparison.OrdinalIgnoreCase)) return;
+        _startupUpdatePromptedVersion = key;
+
+        string headline = phase switch
+        {
+            UpdatePhase.ReadyToRestart => targetTag.Length > 0 ? Loc.F("UpdateReadyHeadline", targetTag) : Loc.T("UpdateReady"),
+            UpdatePhase.WaitingForGame => targetTag.Length > 0 ? Loc.F("UpdateWaitingGameHeadline", targetTag) : Loc.T("CloseGameBeforeInstall"),
+            _ => targetTag.Length > 0 ? $"{Loc.T("NewVersionAvailable")} ({targetTag})" : Loc.T("NewVersionAvailable")
+        };
+        string detail = phase switch
+        {
+            UpdatePhase.ReadyToRestart => Loc.T("UpdateReadyDetail"),
+            UpdatePhase.WaitingForGame => Loc.T("UpdateWaitingGameDetail"),
+            _ => Loc.T("UpdateAvailableDetail")
+        };
+        bool ready = phase == UpdatePhase.ReadyToRestart;
+        var actions = H(
+            ActionButton(Loc.T("Close"), EndDialog).Spaced(0, 0, 8),
+            ActionButton(ready ? Loc.T("RestartAndUpdate") : Loc.T("UpdateNow"), () =>
+            {
+                EndDialog();
+                if (EffectiveUpdatePhase() == UpdatePhase.ReadyToRestart)
+                    Run(() => CheckUpdates(auto: false));
+                else
+                {
+                    Navigate(Page.Settings);
+                    if (!_checking) Run(() => CheckUpdates(auto: false, forceDownload: true));
+                }
+            }, ready ? "rotate-cw" : "download", "Text"));
+        actions.HorizontalAlignment = HorizontalAlignment.Right;
+        Modal(Loc.T("NewVersionAvailable"),
+            V(Paragraph(headline, 14, "Text", 650),
+              Paragraph(detail, 13, "Muted").Spaced(0, 8),
+              actions.Spaced(0, 22)));
     }
 
     private static UpdateSnapshot SnapshotFromStatus(UpdateSnapshot previous, UpdateStatus status, bool gameRunning) => status.State switch

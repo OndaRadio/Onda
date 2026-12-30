@@ -792,7 +792,8 @@ public partial class MainWindow
         if(_link.Current is {} live)
         {
             if(live.RequiresAuth && !live.Authorized){if(!_api.SignedIn)Account();else Notify(_link.Notice);return;}
-            if(live.Tuned && live.Id>0){Run(()=>_link.Send(new{cmd=live.Paused?"resume":"pause"},Life));return;}
+            if(live.Tuned && live.Id>0 && MatchesLiveTrack(live,_current)){Run(()=>_link.Send(new{cmd=live.Paused?"resume":"pause"},Life));return;}
+            if(!live.Tuned && live.Paused && live.Id>0){Run(()=>_link.Send(new{cmd="resume"},Life));return;}
             if(live.StationId==LocalStationId){TuneLocalStationInGame();return;}
             if(_current!=null){StartFrom(_current);return;}
         }
@@ -1919,6 +1920,8 @@ public partial class MainWindow
         if(_repeatButton.IsEnabled || _activeOrder!=(state.ShuffleSupported?state.Shuffle:Store.Prefs.Shuffle))UpdateOrder();
         UpdateAudioControls();
         if(_linkMessage!=_link.Notice){_linkMessage=_link.Notice;if(_linkMessage.Length>0)Notify(_linkMessage);}
+        if(state.Tuned && !string.IsNullOrEmpty(state.StationId))
+            Store.NoteActiveGameStation(state.StationId);
         if(_stationKey!=(state.Tuned?state.StationId:Store.LastStation))ShowStations();
         if(_liveStation!=state.StationId)
         {
@@ -1958,14 +1961,23 @@ public partial class MainWindow
         {
             _liveId=0;
         }
-        else if((state.Id!=_liveId || _current?.Id!=state.Id) && (!state.RequiresAuth || state.Authorized && _api.SignedIn))
+        else if((state.Id!=_liveId || _current?.Id!=state.Id ||
+                 (_current!=null && ((_current.Title==Loc.T("OnAirTrack") && state.Title.Length>0) ||
+                                     (_current.Artist.Length==0 && state.Artist.Length>0) ||
+                                     (_current.Cover.Length==0 && state.Cover.Length>0)))) &&
+                (!state.RequiresAuth || state.Authorized && _api.SignedIn))
         {
             var saved=Store.Tracks.GetValueOrDefault(state.Id)??_queue.FirstOrDefault(x=>x.Id==state.Id);
             var song=new Track(state.Id,state.Title.Length>0?state.Title:saved?.Title??Loc.T("OnAirTrack"),state.Artist.Length>0?state.Artist:saved?.Artist??"",
                 saved?.Album??"",state.Cover.Length>0?Format.AlbumSlug(state.Cover):saved?.Cover??"", state.DurationMs>0?(int)(state.DurationMs/1000):saved?.Seconds??0,state.Quality,saved?.AlbumId??0);
             if(saved?.Artist==song.Artist)song=song with {Credits=saved.Credits};
-            _liveId=state.Id;_current=song;_offset=0;
-            Safe(()=>Store.Remember(song));SaveSoon();ShowShelf();
+            bool trackChanged=state.Id!=_liveId || _current?.Id!=state.Id;
+            _liveId=state.Id;_current=song;
+            if(trackChanged)_offset=0;
+            if(state.Tuned && !state.Paused)
+            {
+                Safe(()=>Store.Remember(song));SaveSoon();ShowShelf();
+            }
             if(song.Cover.Length==0 && song.Id>0)
                 Run(()=>EnrichTrackMetadataAsync(song,_profileRevision),true);
         }
@@ -1991,6 +2003,7 @@ public partial class MainWindow
         if(_shutting||!_ready)return;
         // A queue can grow or be reordered without a track change.
         RefreshTaskbarTransport();
+        SyncWindowsMediaSession();
         RefreshPlaybackPanels();
         if(_awaitingGame is {} limit && DateTimeOffset.UtcNow>=limit)
         {
@@ -2002,10 +2015,11 @@ public partial class MainWindow
         bool holdingHandoff=ShouldHoldPcHandoffClock(live,out var heldHandoff);
         long pendingGameMs=0,pendingGameDur=0;
         bool holdingPendingGame=!holdingHandoff && TryGetPendingGameHandoffClock(out pendingGameMs,out pendingGameDur);
-        long ms=holdingHandoff ? heldHandoff.StartPositionMs : holdingPendingGame ? pendingGameMs : live?.PositionMs??saved?.PositionMs??_player.Position;
+        bool liveTracksCurrent=live is {Tuned:true} && MatchesLiveTrack(live,_current);
+        long ms=holdingHandoff ? heldHandoff.StartPositionMs : holdingPendingGame ? pendingGameMs : liveTracksCurrent ? live!.PositionMs : saved?.PositionMs ?? _player.Position;
         long total=holdingHandoff && heldHandoff.DurationMs>0 ? heldHandoff.DurationMs
             : holdingPendingGame && pendingGameDur>0 ? pendingGameDur
-            : live is {DurationMs:>0} st ? st.DurationMs
+            : liveTracksCurrent && live is {DurationMs:>0} st ? st.DurationMs
             : _dispatchedPcHandoff is {DurationMs:>0} disp && (live?.Id==0 || live?.Id==disp.TrackId || live?.PendingId==disp.TrackId) ? disp.DurationMs
             : _player.Open?_player.Duration:saved?.DurationMs??(_current?.Seconds??0)*1000L;
         var value=total>0?Math.Clamp((double)ms/total,0,1):0;
@@ -2015,6 +2029,7 @@ public partial class MainWindow
         if(Elapsed.Text!=elapsedText)Elapsed.Text=elapsedText;
         string durationText=_loadingAudio!=null && _link.Current==null ? "–:––" : Format.Time(total);
         if(Duration.Text!=durationText)Duration.Text=durationText;
+        if(!_dragging && total>0)SyncWindowsMediaTimeline(ms,total);
         // Pre-warm the next queued track on the server during the last 18 seconds for near-instant transitions.
         if(!_link.Connected && DesktopPlayback && _player.Open && _player.IsPlaying && total>=20000 && !_repeat)
         {
@@ -2122,6 +2137,7 @@ public partial class MainWindow
         if(_preservedDesktopBeforeGame is {} preservedHandoff && _current?.Id==preservedHandoff.Track.Id)
             _preservedDesktopBeforeGame=preservedHandoff with { PositionMs=position, DurationMs=total };
         UpdateDiscordPresence();
+        SyncWindowsMediaTimeline(position,total,force:true);
         TickClock();
     }
     private void UpdateSound()

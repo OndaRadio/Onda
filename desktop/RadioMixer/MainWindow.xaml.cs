@@ -516,6 +516,7 @@ public partial class MainWindow : Window
         _localWatcher?.Dispose();
         DisposeUpdaterState();
         _discordPresence?.Dispose();
+        DisposeWindowsMediaSession();
         UpdateMediaKeys();
         if(!_choosingUsageMode)SaveDesktopSession();
         _clock.Stop();_poll.Stop();_tidalSync.Stop();_spotifySync.Stop();_save.Stop();_saveTidalCache.Stop();_saveSpotifyCache.Stop();_toasts.Stop();

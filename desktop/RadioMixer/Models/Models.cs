@@ -273,7 +273,7 @@ internal static class Element
 }
 
 internal sealed record SearchPage<T>(List<T> Items,int NextOffset,bool HasMore,int Total);
-internal sealed record SearchArtist(ArtistCredit Credit,string Portrait);
+internal sealed record SearchArtist(ArtistCredit Credit,string Portrait,int Popularity=0);
 internal sealed record ArtistCredit(long Id,string Name)
 {
     internal static ArtistCredit Parse(JsonElement entry)
@@ -306,6 +306,7 @@ internal sealed record Track(long Id, string Title, string Artist, string Album 
     [JsonIgnore] public bool StreamConfirmed {get;init;}
     [JsonIgnore] public int Popularity {get;init;}
     [JsonIgnore] public int Bpm {get;init;}
+    [JsonIgnore] public string Version {get;init;}="";
     [JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingDefault)]
     public bool SpatialOnly {get;init;}
     [JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingDefault)]
@@ -409,6 +410,7 @@ internal sealed record Track(long Id, string Title, string Artist, string Album 
               ReleaseYear=CatalogYear(t)??CatalogYear(a)??0, Explicit=t.Yes("explicit"),
               Popularity=Math.Clamp(t.Num("popularity"),0,100),
               Bpm=t.Num("bpm") is >=40 and <=240 ? t.Num("bpm") : 0,
+              Version=Format.SafeTitle(t.Str("version"),120),
               Unavailable=RadioMixer.Services.CatalogAvailability.IsUnavailable(t),
               StreamConfirmed=t.Yes("allowStreaming") && t.Yes("streamReady"),
               HasAudioModes=t.Get("audioModes") is {ValueKind:JsonValueKind.Array} modes && modes.GetArrayLength()>0,
@@ -436,6 +438,7 @@ internal sealed record Mix(string Id, string Title, string Cover, int Total, Lis
     [JsonIgnore] public bool Unavailable {get;init;}
     [JsonIgnore] public bool SpatialOnly {get;init;}
     [JsonIgnore] public bool Explicit {get;init;}
+    [JsonIgnore] public int Popularity {get;init;}
     [JsonIgnore] public int ProviderTotal {get;init;}
 
     public static Mix Parse(JsonElement json, ListKind kind = ListKind.Mixer)
@@ -477,6 +480,7 @@ internal sealed record Mix(string Id, string Title, string Cover, int Total, Lis
             DurationSeconds=rawDuration,
             AlbumArtist=albumArtist,
             Explicit=kind==ListKind.Album && row.Yes("explicit"),
+            Popularity=Math.Clamp(row.Num("popularity"),0,100),
             Unavailable=kind==ListKind.Album && RadioMixer.Services.CatalogAvailability.IsUnavailable(row),
             SpatialOnly=kind is ListKind.Album or ListKind.PublicPlaylist &&
                 RadioMixer.Services.CatalogAvailability.IsSpatialOnly(row),

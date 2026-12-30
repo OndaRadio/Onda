@@ -398,6 +398,66 @@ internal static class Covers
         }
     }
 
+    internal static async Task<byte[]?> GetRawBytesAsync(string? cover,CancellationToken cancel=default)
+    {
+        if(!TryResolveCover(cover,out var id,out bool isSpotify,out var diskStem) || cancel.IsCancellationRequested)
+            return null;
+        if(IsLocal(id))
+        {
+            if(!_local.TryGetValue(id,out var entry) || entry.Missing)return null;
+            try
+            {
+                return await Task.Run(()=>LocalAudioMetadata.ReadArtwork(entry.Path,cancel),cancel).ConfigureAwait(false);
+            }
+            catch(Exception ex) when(ex is OperationCanceledException or IOException or UnauthorizedAccessException)
+            {return null;}
+        }
+        static async Task<byte[]?> ReadDiskAsync(string path,CancellationToken ct)
+        {
+            try
+            {
+                var info=new FileInfo(path);
+                if(!info.Exists || info.Length is <8 or >MaxFileBytes)return null;
+                return await File.ReadAllBytesAsync(path,ct).ConfigureAwait(false);
+            }
+            catch(Exception ex) when(ex is OperationCanceledException or IOException or UnauthorizedAccessException)
+            {return null;}
+        }
+        async Task<byte[]?> TryCachedDiskAsync()
+        {
+            var disk=_disk;
+            if(disk==null)return null;
+            string[] candidates=isSpotify
+                ? [Path.Combine(disk,diskStem+".jpg")]
+                : [Path.Combine(disk,id+".640.jpg"),Path.Combine(disk,id+".320.jpg"),Path.Combine(disk,id+".160.jpg")];
+            foreach(var path in candidates)
+            {
+                var data=await ReadDiskAsync(path,cancel).ConfigureAwait(false);
+                if(data!=null)return data;
+            }
+            return null;
+        }
+        if(await TryCachedDiskAsync().ConfigureAwait(false) is {} cached)return cached;
+        var bitmap=await Get(cover,large:false,portrait:false,cancel).ConfigureAwait(false);
+        if(cancel.IsCancellationRequested)return null;
+        if(await TryCachedDiskAsync().ConfigureAwait(false) is {} downloaded)return downloaded;
+        if(bitmap==null)return null;
+        try
+        {
+            return await Task.Run(()=>
+            {
+                cancel.ThrowIfCancellationRequested();
+                using var ms=new MemoryStream();
+                var encoder=new JpegBitmapEncoder{QualityLevel=88};
+                encoder.Frames.Add(BitmapFrame.Create(bitmap));
+                encoder.Save(ms);
+                return ms.ToArray();
+            },cancel).ConfigureAwait(false);
+        }
+        catch(Exception ex) when(ex is OperationCanceledException or InvalidOperationException or NotSupportedException)
+        {return null;}
+    }
+
     public static Color Tint(BitmapSource? img)
     {
         if(img==null) return Color.FromRgb(54,48,46);

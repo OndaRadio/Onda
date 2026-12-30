@@ -1,4 +1,3 @@
-using System.Globalization;
 using Page=RadioMixer.Models.Page;
 
 namespace RadioMixer;
@@ -45,7 +44,7 @@ public partial class MainWindow
             totalCount>0 && (ends.Length==0 || ends[^1]<totalCount) ? [..ends,totalCount] : ends;
     }
 
-    private readonly record struct LocalMatch(Track Song,int Rank,bool Album);
+    private readonly record struct LocalMatch(Track Song,bool Album);
 
     private sealed class SearchSession(SearchCatalog data,CancellationToken token)
     {
@@ -114,27 +113,33 @@ public partial class MainWindow
         // Snapshot the mutable index on the dispatcher. Filtering a large
         // collection must not stall typing, playback, or a category switch.
         DrawSearch(session,reset:true);
-        var culture=Loc.Culture;
         var restored=_restoringPage;
+        var query=SearchRanking.Prepare(term);
         Run(async()=>
         {
             if(term.Length>=2 && restored==null)await Task.Delay(130,session.Token);
             if(!session.Current(this))return;
-            var songs=Store.Tracks.Values.ToArray();
+            Track[] songs;
+            if(_localTracks.Count==0)
+                songs=Store.Tracks.Values.ToArray();
+            else
+            {
+                var combined=new List<Track>(Store.Tracks.Count+_localTracks.Count);
+                var ids=new HashSet<long>();
+                foreach(var t in Store.Tracks.Values)
+                    if(ids.Add(t.Id))combined.Add(t);
+                foreach(var t in _localTracks)
+                    if(!t.Unavailable && ids.Add(t.Id))combined.Add(t);
+                songs=combined.ToArray();
+            }
             var matches=await Task.Run(()=>
             {
-                var wanted=term.Split(' ',StringSplitOptions.RemoveEmptyEntries);
-                bool Match(string field,string word)=>culture.CompareInfo.IndexOf(field,word,
-                    CompareOptions.IgnoreCase|CompareOptions.IgnoreNonSpace)>=0;
                 var list=new List<LocalMatch>();
                 foreach(var song in songs)
                 {
                     session.Token.ThrowIfCancellationRequested();
-                    bool ok=true;
-                    foreach(var word in wanted)
-                        if(!Match(song.Title,word) && !Match(song.Artist,word) && !Match(song.Album,word)){ok=false;break;}
-                    if(ok)list.Add(new(song,SearchRank(song.Title,term,culture.CompareInfo),
-                        song.AlbumId>0 && (Match(song.Album,term) || Match(song.Artist,term))));
+                    if(SearchRanking.MatchesTrackQuery(song,query))
+                        list.Add(new(song,SearchRanking.MatchesAlbumField(song,query)));
                     if(list.Count==50000)break;
                 }
                 return list;
@@ -224,7 +229,7 @@ public partial class MainWindow
         if(_searchType!="Album" || !session.Current(this) || data.Api.Origin!=Endpoints.Existing ||
             data.Tracks==null || data.Albums==null || data.CheckedAlbumId!=0)return;
         var song=data.Tracks.Items.Where(t=>IsTrackAvailable(t) && t.AlbumId>0 &&
-                SearchRank(t.Title,data.Term)==0).OrderByDescending(t=>t.Popularity).FirstOrDefault();
+                SearchRanking.IsExactTitleMatch(t.Title,data.Term)).OrderByDescending(t=>t.Popularity).FirstOrDefault();
         if(song==null)return;
         data.CheckedAlbumId=song.AlbumId;
         if(data.Albums.Items.Any(m=>m.Id==song.AlbumId.ToString()))return;
@@ -362,22 +367,6 @@ public partial class MainWindow
         return ends.Length;
     }
 
-    private static int SearchRank(string value,string term,CompareInfo? compare=null)
-    {
-        if(term.Length==0)return 0;
-        compare??=Loc.Culture.CompareInfo;
-        const CompareOptions flags=CompareOptions.IgnoreCase|CompareOptions.IgnoreNonSpace;
-        if(compare.Compare(value,term,flags)==0)return 0;
-        if(compare.IsPrefix(value,term,flags))
-        {
-            // A number is part of the title. "Veleno 69" is not a strong
-            // prefix hit for "Veleno 6".
-            if(char.IsDigit(term[^1]) && value.Length>term.Length && char.IsDigit(value[term.Length]))return 3;
-            return 1;
-        }
-        return compare.IndexOf(value,term,flags)>=0?2:3;
-    }
-
     private IEnumerable<LocalMatch> AvailableMatches(SearchSession session)
     {
         // A prior library snapshot may predate the current catalog availability
@@ -395,27 +384,24 @@ public partial class MainWindow
                 Store.History.Count>0?Store.History:_djMixTracks;
             return initial.Where(IsTrackAvailable).DistinctBy(t=>t.Id).Take(50000).ToList();
         }
+        var query=SearchRanking.Prepare(data.Term);
         var raw=data.Tracks?.Items??[];
         var ends=data.TrackBatchEnds;
         var seen=new HashSet<long>();
-        var list=new List<(Track Song,int Batch,int Rank)>(raw.Count+session.Local.Count);
+        var list=new List<(Track Song,int Batch,int Index)>(raw.Count+session.Local.Count);
         for(int i=0;i<raw.Count;i++)
         {
             var t=raw[i];
             if(!IsTrackAvailable(t) || !seen.Add(t.Id))continue;
-            list.Add((t,BatchOf(i,ends),SearchRank(t.Title,data.Term)));
+            list.Add((t,BatchOf(i,ends),i));
         }
+        int localIndex=raw.Count;
         foreach(var local in AvailableMatches(session))
         {
             if(!seen.Add(local.Song.Id))continue;
-            list.Add((local.Song,0,local.Rank));
+            list.Add((local.Song,0,localIndex++));
         }
-        return list
-            .OrderBy(m=>m.Batch)
-            .ThenBy(m=>m.Rank)
-            .ThenByDescending(m=>m.Rank==0?m.Song.Popularity:0)
-            .Select(m=>m.Song)
-            .ToList();
+        return SearchRanking.RankTracks(query,list);
     }
 
     private List<SearchResult> SearchRows(SearchSession session,List<Track> songs)
@@ -423,112 +409,142 @@ public partial class MainWindow
         var data=session.Data;
         string term=data.Term;
         bool blank=term.Length==0;
-        List<(SearchResult Row,int Batch)> Albums()
+        var query=SearchRanking.Prepare(term);
+
+        List<(SearchResult Row,int Batch,SearchRanking.Score Score,int Index)> Albums()
         {
             var remote=data.Albums?.Items??[];
             var ends=data.AlbumBatchEnds;
             var hidden=remote.Where(m=>m.SpatialOnly || m.Unavailable).Select(m=>m.Id).ToHashSet(StringComparer.Ordinal);
             var seen=new HashSet<string>(StringComparer.Ordinal);
-            var list=new List<(SearchResult,int)>(remote.Count+4);
+            var list=new List<(SearchResult,int,SearchRanking.Score,int)>(remote.Count+4);
+            int idx=0;
             if(data.ParentAlbum is {} parent && !parent.SpatialOnly && !parent.Unavailable && seen.Add(parent.Id))
-                list.Add((new SearchResult(Collection:parent),0));
+                list.Add((new SearchResult(Collection:parent),0,SearchRanking.ScoreAlbum(query,parent,data.CheckedAlbumId,idx),idx++));
             for(int i=0;i<remote.Count;i++)
             {
                 var m=remote[i];
                 if(m.SpatialOnly || m.Unavailable || !seen.Add(m.Id))continue;
-                list.Add((new SearchResult(Collection:m),BatchOf(i,ends)));
+                list.Add((new SearchResult(Collection:m),BatchOf(i,ends),SearchRanking.ScoreAlbum(query,m,data.CheckedAlbumId,idx),idx++));
             }
             var matches=blank?Store.Tracks.Values.Where(IsTrackAvailable):
                 AvailableMatches(session).Where(m=>m.Album).Select(m=>m.Song);
             foreach(var m in LocalAlbums(matches))
             {
                 if(hidden.Contains(m.Id) || !seen.Add(m.Id))continue;
-                list.Add((new SearchResult(Collection:m),0));
+                list.Add((new SearchResult(Collection:m),0,SearchRanking.ScoreAlbum(query,m,data.CheckedAlbumId,idx),idx++));
             }
             return list;
         }
-        List<(SearchResult Row,int Batch)> Playlists()
+        List<(SearchResult Row,int Batch,SearchRanking.Score Score,int Index)> Playlists()
         {
             var seen=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var list=new List<(SearchResult,int)>();
-            foreach(var m in AccountPlaylists().Where(m=>SearchRank(m.Title,term)<3))
-                if(seen.Add(m.Id))list.Add((new SearchResult(Collection:m),0));
+            var list=new List<(SearchResult,int,SearchRanking.Score,int)>();
+            int idx=0;
+            foreach(var m in AccountPlaylists())
+            {
+                var score=SearchRanking.ScorePlaylist(query,m,idx);
+                if(score.Tier<3 && seen.Add(m.Id))
+                    list.Add((new SearchResult(Collection:m),0,score,idx++));
+            }
             var remote=data.Playlists?.Items??[];
             var ends=data.PlaylistBatchEnds;
             for(int i=0;i<remote.Count;i++)
             {
                 var m=remote[i];
                 if(m.SpatialOnly || !seen.Add(m.Id))continue;
-                list.Add((new SearchResult(Collection:m),BatchOf(i,ends)));
+                list.Add((new SearchResult(Collection:m),BatchOf(i,ends),SearchRanking.ScorePlaylist(query,m,idx),idx++));
             }
             return list;
         }
-        List<(SearchResult Row,int Batch)> Artists()
+        List<(SearchResult Row,int Batch,SearchRanking.Score Score,int Index)> Artists()
         {
             if(data.Artists?.Items is {Count:>0} artists)
             {
                 var ends=data.ArtistBatchEnds;
                 var seen=new HashSet<long>();
-                var list=new List<(SearchResult,int)>(artists.Count);
+                var list=new List<(SearchResult,int,SearchRanking.Score,int)>(artists.Count);
+                int idx=0;
                 for(int i=0;i<artists.Count;i++)
                 {
                     var a=artists[i];
                     if(!seen.Add(a.Credit.Id))continue;
-                    list.Add((new SearchResult(Artist:a),BatchOf(i,ends)));
+                    list.Add((new SearchResult(Artist:a),BatchOf(i,ends),SearchRanking.ScoreArtist(query,a,idx),idx++));
                 }
                 return list;
             }
             var seenKeys=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var derived=new List<(SearchResult,int)>();
+            var derived=new List<(SearchResult,int,SearchRanking.Score,int)>();
+            int dIdx=0;
             foreach(var t in songs)
             {
-                foreach(var a in t.Artists().Where(a=>SearchRank(a.Name,term)<3))
+                foreach(var a in t.Artists())
                 {
+                    var candidate=new SearchArtist(a,"");
+                    var score=SearchRanking.ScoreArtist(query,candidate,dIdx);
+                    if(score.Tier>=3)continue;
                     string key=a.Id>0?a.Id.ToString():a.Name;
-                    if(seenKeys.Add(key))derived.Add((new SearchResult(Artist:new(a,""),Seed:t),0));
+                    if(seenKeys.Add(key))derived.Add((new SearchResult(Artist:candidate,Seed:t),0,score,dIdx++));
                 }
             }
             return derived;
         }
-        int Rank(SearchResult row)
-        {
-            int match=SearchRank(row.Title,term);
-            if(row.IsAlbum && row.Collection?.Id==data.CheckedAlbumId.ToString())return Math.Min(match,1);
-            if(match==3 && row.Title.Length>=3 && Loc.Culture.CompareInfo.IsPrefix(term,row.Title+" ",
-                CompareOptions.IgnoreCase|CompareOptions.IgnoreNonSpace))return 2;
-            // Preserve the provider's ranking among curated playlists containing the
-            // same wording.
-            if(row.Collection?.Kind==ListKind.PublicPlaylist && match==2)return 1;
-            return match;
-        }
-        List<SearchResult> Ordered(IEnumerable<(SearchResult Row,int Batch)> rows)=>
-            rows.OrderBy(r=>r.Batch).ThenBy(r=>Rank(r.Row)).Select(r=>r.Row).ToList();
-        if(_searchType=="Album")return Ordered(Albums());
-        if(_searchType=="Playlist")return Ordered(Playlists());
-        if(_searchType=="Artisti")return Ordered(Artists());
+        static List<(SearchResult Row,SearchRanking.Score Score)> OrderedScored(
+            IEnumerable<(SearchResult Row,int Batch,SearchRanking.Score Score,int Index)> rows)=>
+            rows.OrderBy(r=>r.Batch).ThenBy(r=>r.Score.Tier).ThenByDescending(r=>r.Score.TieScore).ThenBy(r=>r.Index)
+                .Select(r=>(r.Row,r.Score)).ToList();
+
+        if(_searchType=="Album")return OrderedScored(Albums()).Select(x=>x.Row).ToList();
+        if(_searchType=="Playlist")return OrderedScored(Playlists()).Select(x=>x.Row).ToList();
+        if(_searchType=="Artisti")return OrderedScored(Artists()).Select(x=>x.Row).ToList();
         if(blank)return songs.Take(100).Select(t=>new SearchResult(Track:t)).ToList();
 
-        // Preserve catalog order within each relevance band. Give an exact song
-        // first place over same-name collections and keep the mix varied.
-        var ranked=new List<(SearchResult Row,int Match,int Order)>();
+        var orderedArtists=OrderedScored(Artists());
+        var orderedAlbums=OrderedScored(Albums());
+        var orderedPlaylists=OrderedScored(Playlists());
+
+        bool hasStrongExactArtistHits=songs.Take(24).Any(s=>s.Popularity>=40 && SearchRanking.IsExactArtistOnTrack(query,s));
+        var scoredSongs=songs.Select((t,i)=>(Row:new SearchResult(Track:t),
+            Score:SearchRanking.ScoreTrack(query,t,i,hasStrongExactArtistHits))).ToList();
+
+        // If the query is an exact artist name (e.g. "The Weeknd", "Bastille"),
+        // elevate the exact Artist card to #1 ahead of same-name tracks or hits.
+        bool artistHero=orderedArtists.Count>0 && orderedArtists[0].Score.Tier==0 &&
+            (scoredSongs.Count==0 || scoredSongs[0].Score.Tier>0 ||
+             (scoredSongs[0].Row.Track is {} topSong &&
+              (SearchRanking.IsExactArtistOnTrack(query,topSong) || topSong.Popularity<25)));
+
+        var ranked=new List<(SearchResult Row,int Tier,int Order)>();
         var included=new HashSet<string>(StringComparer.Ordinal);
-        void Add(IEnumerable<SearchResult> group,int cap,int start,int stride)
+        void Add(IEnumerable<(SearchResult Row,SearchRanking.Score Score)> group,int cap,int start,int stride)
         {
             int rank=start;
-            foreach(var row in group.Take(cap))
+            foreach(var (row,score) in group.Take(cap))
             {
                 if(!included.Add(row.Id))continue;
-                ranked.Add((row,Rank(row),rank));
+                ranked.Add((row,score.Tier,rank));
                 rank+=stride;
             }
         }
-        var songRows=songs.Select(t=>new SearchResult(Track:t)).ToList();
-        Add(songRows,24,0,3);
-        Add(Ordered(Artists()),8,4,9);
-        Add(Ordered(Albums()),10,5,7);
-        Add(Ordered(Playlists()),10,7,5);
-        var result=ranked.OrderBy(r=>r.Match).ThenBy(r=>r.Order).Select(r=>r.Row).ToList();
-        foreach(var row in songRows)
+        if(artistHero)
+        {
+            // Keep the exact artist card at #1 and interleave their songs, albums,
+            // and same-name playlists together so user playlists named after the
+            // artist never bury the artist's actual tracks.
+            Add(orderedArtists,8,0,9);
+            Add(scoredSongs,24,1,3);
+            Add(orderedAlbums.Select(x=>(x.Row,x.Score with {Tier=Math.Max(x.Score.Tier,1)})),10,5,7);
+            Add(orderedPlaylists.Select(x=>(x.Row,x.Score with {Tier=Math.Max(x.Score.Tier,1)})),10,8,5);
+        }
+        else
+        {
+            Add(scoredSongs,24,0,3);
+            Add(orderedArtists,8,4,9);
+            Add(orderedAlbums,10,5,7);
+            Add(orderedPlaylists,10,7,5);
+        }
+        var result=ranked.OrderBy(r=>r.Tier).ThenBy(r=>r.Order).Select(r=>r.Row).ToList();
+        foreach(var (row,_) in scoredSongs)
             if(included.Add(row.Id))result.Add(row);
         return result;
     }
