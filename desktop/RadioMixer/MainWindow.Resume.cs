@@ -96,7 +96,7 @@ public partial class MainWindow
                 localOnly && source is not { Kind: ListKind.Local, Id: "local-files" } ? null : source,
                 localOnly ? null : _followingPlaylist?.Pages ?? _pendingPages,
                 DesktopShuffle, PlaybackSession.CaptureDuplicateDates(original), selectedSlot,
-                localOnly ? null : CaptureRecentShuffleIds(), _queueTrimmed).Write(file);
+                CaptureRecentShuffleIds(localOnly), _queueTrimmed).Write(file);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
         {
@@ -134,7 +134,9 @@ public partial class MainWindow
                 if (localOnly)
                 {
                     if (saved.Queue.Any(t => !Track.IsLocalId(t.Id))) return null;
-                    saved = saved with { DjMix = false, More = null, RecentShuffleIds = null,
+                    long[]? localRecent = saved.RecentShuffleIds?.Where(Track.IsLocalId).ToArray();
+                    saved = saved with { DjMix = false, More = null,
+                        RecentShuffleIds = localRecent is { Length: > 0 } ? localRecent : null,
                         Source = saved.Source is { Kind: ListKind.Local, Id: "local-files" } ? saved.Source : null };
                 }
                 List<Track>? localTracks = null;
@@ -211,7 +213,7 @@ public partial class MainWindow
                     _playbackFavoritesAccount = saved.Source?.FavoritesAccount;
                 if (saved.Shuffle is { } shuffle)
                     Store.Prefs.Shuffle = shuffle;
-                RestoreRecentShuffleIds(saved.RecentShuffleIds);
+                RestoreRecentShuffleIds(saved.RecentShuffleIds, localOnly: !_api.SignedIn);
                 if (_playbackOrigin?.Kind is ListKind.Personal or ListKind.Favorites &&
                     saved.More is { Received: > 0 and <= PlaybackSession.QueueLimit, Filter.Length: <= 128 })
                     _pendingPages = saved.More;

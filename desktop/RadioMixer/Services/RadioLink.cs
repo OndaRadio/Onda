@@ -92,7 +92,7 @@ internal sealed class RadioLink : IDisposable
     public event Action<string>? Unavailable;
 
     private static readonly HashSet<string> Hosts = new(StringComparer.OrdinalIgnoreCase)
-        { "larp", "larp-znver5", "larp-alderlake", "native-vi", "darner", "vodka", "vodka-avx1", "vodka-continued", "tequila", "victory", "victory-suspect", "suspect", "xcl", "foxhound", "kelvaroq", "coroq-engine", "game_scarlett_master" };
+        { "larp", "larp-znver5", "larp-alderlake", "native-vi", "darner", "vodka", "vodka-avx1", "vodka-continued", "tequila", "tequila-native", "victory", "victory-suspect", "suspect", "xcl", "foxhound", "kelvaroq", "coroq-engine", "game_scarlett_master" };
 
     private static readonly HashSet<string> SelfToolNames = new(StringComparer.OrdinalIgnoreCase)
         { "onda", "radiomixer", "radioinjector" };

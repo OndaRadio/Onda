@@ -645,6 +645,10 @@ public partial class MainWindow
                     Store.Remember(track);RecordShufflePlayed(track);SaveSoon();_offset=0;
                     ShowShelf();
                 }
+                else
+                {
+                    RecordShufflePlayed(track);
+                }
                 if(_page==Page.Queue)QueuePage();
                 if(!track.IsLocal && _playingDjMix && !_refillingDjMix && _queue.Count-_queueIndex<=3)
                     Run(()=>RefillDjMixQueueAsync(track.Id),true);

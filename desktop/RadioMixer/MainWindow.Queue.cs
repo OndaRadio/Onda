@@ -250,9 +250,13 @@ public partial class MainWindow
         return sb.Length>0 ? sb.ToString() : "custom";
     }
 
+    private static bool IsLocalHistoryMix(Mix? source) =>
+        source != null && (source.Kind == ListKind.Local || source.Id == LocalStationId || source.Id == "local-files");
+
     private string? ResolveHistoryStationId(Mix? source)
     {
-        if(source==null || source.Id==LocalStationId)return null;
+        if(source==null)return null;
+        if(IsLocalHistoryMix(source))return LocalStationId;
         if(source.Id=="DJ_MIXER")return "DJ_MIXER";
         if(Store.Stations.Any(s=>s.Id==source.Id))return source.Id;
         if(RadioIdFor(source) is {Length:>0} radioId && Store.Stations.Any(s=>s.Id==radioId))return radioId;
@@ -261,12 +265,13 @@ public partial class MainWindow
 
     private string? RadioHistoryPathFor(string? stationId)
     {
-        if(string.IsNullOrEmpty(stationId) || stationId==LocalStationId || Store.IsPersonal)return null;
+        if(string.IsNullOrEmpty(stationId) || Store.IsPersonal)return null;
+        if(stationId==LocalStationId)return Path.Combine(Store.DataDir,"RadioHistory_local_files.txt");
         string file=stationId=="DJ_MIXER" ? "RadioHistory.txt" : $"RadioHistory_{SanitizeHistoryToken(stationId)}.txt";
         return Path.Combine(Store.DataDir,file);
     }
 
-    private static List<(long Id,string NormKey)> ReadRadioHistoryEntries(string file)
+    private static List<(long Id,string NormKey)> ReadRadioHistoryEntries(string file,bool localStation=false)
     {
         var entries=new List<(long,string)>();
         try
@@ -283,7 +288,16 @@ public partial class MainWindow
                 string idPart=sep<0 ? line : line[..sep];
                 string keyPart=sep<0 ? "" : line[(sep+1)..];
                 if(!long.TryParse(idPart,out long tid) || tid<=0)continue;
-                entries.Add((tid,keyPart));
+                if(localStation)
+                {
+                    long localId=-tid;
+                    if(!Track.IsLocalId(localId))continue;
+                    entries.Add((localId,keyPart));
+                }
+                else
+                {
+                    entries.Add((tid,keyPart));
+                }
             }
             if(entries.Count>300)entries.RemoveRange(0,entries.Count-300);
         }
@@ -293,19 +307,26 @@ public partial class MainWindow
 
     private void AppendStationRadioHistoryIfIdle(Track track)
     {
-        if(_isolated || Store.IsPersonal || _link.Connected || _gameDetected || track.Id<=0)return;
-        string? stationId=ResolveHistoryStationId(_playbackOrigin);
+        if(_isolated || Store.IsPersonal || _link.Connected || _gameDetected)return;
+        bool isLocal=track.IsLocal && Track.IsLocalId(track.Id);
+        if(!isLocal && track.Id<=0)return;
+        string? stationId=isLocal ? LocalStationId : ResolveHistoryStationId(_playbackOrigin);
         string? path=RadioHistoryPathFor(stationId);
         if(string.IsNullOrEmpty(path))return;
         try
         {
-            var entries=ReadRadioHistoryEntries(path);
+            var entries=ReadRadioHistoryEntries(path,localStation:isLocal);
             if(entries.Count>0 && entries[^1].Id==track.Id)return;
             string normKey=SmartShuffle.NormalizeTrackKey(track.Title,SmartShuffle.PrimaryArtistRaw(track));
             entries.Add((track.Id,normKey));
             while(entries.Count>300)entries.RemoveAt(0);
             var sb=new System.Text.StringBuilder(entries.Count*40);
-            foreach(var (id,key) in entries)sb.Append(id).Append('|').Append(key).Append('\n');
+            foreach(var (id,key) in entries)
+            {
+                long serializedId=isLocal ? -id : id;
+                if(serializedId<=0)continue;
+                sb.Append(serializedId).Append('|').Append(key).Append('\n');
+            }
             Workspace.AtomicWrite(path,System.Text.Encoding.UTF8.GetBytes(sb.ToString()),durable:false);
         }
         catch(Exception ex) when(ex is IOException or UnauthorizedAccessException) { }
@@ -327,7 +348,8 @@ public partial class MainWindow
     private void RecordShufflePlayed(Track track)
     {
         EnsureShuffleHistoryProfile();
-        if(track.Id<=0)return;
+        bool isLocal=track.IsLocal && Track.IsLocalId(track.Id);
+        if(!isLocal && track.Id<=0)return;
         _recentShuffleIds.Remove(track.Id);
         _recentShuffleIds.Add(track.Id);
         while(_recentShuffleIds.Count>RecentShuffleHistoryCap)
@@ -341,13 +363,15 @@ public partial class MainWindow
         AppendStationRadioHistoryIfIdle(track);
     }
 
-    private long[]? CaptureRecentShuffleIds()
+    private long[]? CaptureRecentShuffleIds(bool localOnly=false)
     {
         EnsureShuffleHistoryProfile();
-        return _recentShuffleIds.Count>0 ? [.._recentShuffleIds] : null;
+        if(!localOnly)return _recentShuffleIds.Count>0 ? [.._recentShuffleIds] : null;
+        var filtered=_recentShuffleIds.Where(Track.IsLocalId).ToArray();
+        return filtered.Length>0 ? filtered : null;
     }
 
-    private void RestoreRecentShuffleIds(long[]? ids)
+    private void RestoreRecentShuffleIds(long[]? ids,bool localOnly=false)
     {
         ClearRecentShuffleHistory();
         if(ids is not {Length:>0})return;
@@ -355,10 +379,11 @@ public partial class MainWindow
         for(int i=start;i<ids.Length;i++)
         {
             long id=ids[i];
-            if(id<=0)continue;
+            if(localOnly ? !Track.IsLocalId(id) : (id<=0 && !Track.IsLocalId(id)))continue;
             _recentShuffleIds.Remove(id);
             _recentShuffleIds.Add(id);
-            if(Store.Tracks.TryGetValue(id,out var t))
+            Track? t=Track.IsLocalId(id) ? FindLocalStationTrack(-id) : Store.Tracks.GetValueOrDefault(id);
+            if(t!=null)
             {
                 string key=SmartShuffle.NormalizeTrackKey(t.Title,SmartShuffle.PrimaryArtistRaw(t));
                 if(key.Length>0)_recentShuffleKeys[id]=key;
@@ -369,11 +394,14 @@ public partial class MainWindow
     private (List<long> OrderedIds,HashSet<string> SongKeys) CollectShuffleHistory(Mix? source,IReadOnlyList<Track>? preceding)
     {
         EnsureShuffleHistoryProfile();
+        bool localSource=IsLocalHistoryMix(source) ||
+            (source==null && preceding!=null && preceding.Count>0 && preceding.All(t=>t.IsLocal));
         var ordered=new List<long>(128);
         var keys=new HashSet<string>(StringComparer.Ordinal);
         void Push(long id,string? key)
         {
-            if(id>0)
+            bool validId=localSource ? Track.IsLocalId(id) : id>0;
+            if(validId)
             {
                 ordered.Remove(id);
                 ordered.Add(id);
@@ -381,14 +409,21 @@ public partial class MainWindow
             if(!string.IsNullOrEmpty(key))keys.Add(key);
         }
 
-        // 1. In-game persisted RadioHistory*.txt (if station-backed and not in private/personal profile)
-        if(!LocalOnly && RadioHistoryPathFor(ResolveHistoryStationId(source)) is { } historyPath)
+        // 1. In-game persisted RadioHistory*.txt (works for both local_files and cloud stations, never private profile)
+        if(localSource)
         {
-            foreach(var (id,key) in ReadRadioHistoryEntries(historyPath))Push(id,key);
+            if(RadioHistoryPathFor(LocalStationId) is { } localHistoryPath)
+            {
+                foreach(var (id,key) in ReadRadioHistoryEntries(localHistoryPath,localStation:true))Push(id,key);
+            }
+        }
+        else if(!LocalOnly && RadioHistoryPathFor(ResolveHistoryStationId(source)) is { } historyPath)
+        {
+            foreach(var (id,key) in ReadRadioHistoryEntries(historyPath,localStation:false))Push(id,key);
         }
 
         // 2. Desktop listening history (Store.History is newest-first -> reverse to oldest-first)
-        if(!LocalOnly)
+        if(!localSource && !LocalOnly)
         {
             for(int i=Store.History.Count-1;i>=0;i--)
             {
@@ -400,6 +435,7 @@ public partial class MainWindow
         // 3. Current desktop session exact shuffle memory (oldest -> newest)
         foreach(long id in _recentShuffleIds)
         {
+            if(localSource ? !Track.IsLocalId(id) : id<=0)continue;
             _recentShuffleKeys.TryGetValue(id,out var key);
             Push(id,key);
         }
@@ -423,7 +459,9 @@ public partial class MainWindow
 
     private Track PickShuffleStart(IReadOnlyList<Track> tracks,Mix? source=null)
     {
-        IReadOnlyList<Track>? preceding=_current is {Id:>0} cur ? [cur] : null;
+        bool localSource=IsLocalHistoryMix(source);
+        IReadOnlyList<Track>? preceding=_current is {} cur &&
+            (localSource ? (cur.IsLocal && Track.IsLocalId(cur.Id)) : cur.Id>0) ? [cur] : null;
         var (orderedIds,songKeys)=CollectShuffleHistory(source??_playbackOrigin,preceding);
         return SmartShuffle.PickStart(tracks,preceding,orderedIds,songKeys);
     }

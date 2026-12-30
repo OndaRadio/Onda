@@ -1801,6 +1801,33 @@ internal sealed class Workspace
         return false;
     }
 
+    private static bool HasTequilaRootMarkers(string dir) =>
+        File.Exists(Path.Combine(dir, "tequila.exe")) ||
+        File.Exists(Path.Combine(dir, "tequila-launcher.exe")) ||
+        File.Exists(Path.Combine(dir, "native", "tequila-native.exe"));
+
+    private static bool IsTequilaInstallDir(string dir, out string tequilaRoot)
+    {
+        tequilaRoot = dir;
+        string leaf = Path.GetFileName(dir);
+        if (leaf.Equals("native", StringComparison.OrdinalIgnoreCase))
+        {
+            string? parent = Path.GetDirectoryName(dir);
+            if (!string.IsNullOrEmpty(parent) &&
+                (HasTequilaRootMarkers(parent) || File.Exists(Path.Combine(dir, "tequila-native.exe"))))
+            {
+                tequilaRoot = Path.TrimEndingDirectorySeparator(parent);
+                return true;
+            }
+        }
+        if (HasTequilaRootMarkers(dir))
+        {
+            tequilaRoot = dir;
+            return true;
+        }
+        return false;
+    }
+
     public bool HasAutoLoadFolderHint(string selectedPath)
     {
         try
@@ -1827,7 +1854,7 @@ internal sealed class Workspace
                 return true;
 
             // Tequila, Vodka, PascalVODKA, Vodka Continued, LARP (LMB / LarpCity), VIctory Suspect and Coroq auto-load mods/ even when the mods folder is created during installation.
-            if (File.Exists(Path.Combine(dir, "tequila.exe")) ||
+            if (IsTequilaInstallDir(dir, out _) ||
                 File.Exists(Path.Combine(dir, "vodka.exe")) ||
                 File.Exists(Path.Combine(dir, "vodka-avx1.exe")) ||
                 File.Exists(Path.Combine(dir, "vodka-continued.exe")) ||
@@ -1867,15 +1894,22 @@ internal sealed class Workspace
         }
         else if (leaf.Equals("plugins", StringComparison.OrdinalIgnoreCase) &&
                  Path.GetDirectoryName(dir) is { Length: > 0 } pluginsParent &&
-                 IsLarpInstallDir(Path.TrimEndingDirectorySeparator(pluginsParent), out string larpRootFromPlugins))
+                 (IsLarpInstallDir(Path.TrimEndingDirectorySeparator(pluginsParent), out string portalRootFromPlugins) ||
+                  IsTequilaInstallDir(Path.TrimEndingDirectorySeparator(pluginsParent), out portalRootFromPlugins)))
         {
-            // LMB / VISE bin\plugins\ only loads .asi plugins, never native .dll mods; route to <root>\mods\.
-            modsDir = Path.Combine(larpRootFromPlugins, "mods");
+            // VISE plugins\ / bin\plugins\ only loads .asi plugins, never native .dll mods; route to <root>\mods\.
+            modsDir = Path.Combine(portalRootFromPlugins, "mods");
         }
         else if (leaf.Equals("plugins", StringComparison.OrdinalIgnoreCase) ||
                  leaf.Equals("asi", StringComparison.OrdinalIgnoreCase))
         {
             modsDir = dir;
+        }
+        else if (IsTequilaInstallDir(dir, out string tequilaRoot))
+        {
+            // Tequila Classic (<root>\tequila.exe) and Native (<root>\native\tequila-native.exe) both load <root>\mods\,
+            // avoiding VISE's .asi-only <root>\plugins\ folder.
+            modsDir = Path.Combine(tequilaRoot, "mods");
         }
         else if (IsLarpInstallDir(dir, out string larpRoot))
         {
@@ -1972,7 +2006,7 @@ internal sealed class Workspace
 
     internal static readonly string[] KnownPortalExecutables =
     [
-        "tequila.exe", "vodka.exe", "vodka-avx1.exe", "vodka-continued.exe", "larp.exe", "larp-znver5.exe", "larp-alderlake.exe", "Native-VI.exe", "darner.exe",
+        "tequila.exe", "tequila-native.exe", "vodka.exe", "vodka-avx1.exe", "vodka-continued.exe", "larp.exe", "larp-znver5.exe", "larp-alderlake.exe", "Native-VI.exe", "darner.exe",
         "victory.exe", "victory-suspect.exe", "suspect.exe",
         "xcl.exe", "foxhound.exe", "kelvaroq.exe", "coroq-engine.exe",
         "game_scarlett_master.exe"
@@ -2021,6 +2055,7 @@ internal sealed class Workspace
         return lower switch
         {
             "tequila" => "Tequila",
+            "tequila-native" => "Tequila Native",
             "vodka" => "Vodka",
             "vodka-avx1" => "PascalVODKA (AVX1)",
             "vodka-continued" => "Vodka Continued",
@@ -2119,6 +2154,8 @@ internal sealed class Workspace
                 List<string> candidateDirs = [];
                 if (IsLarpInstallDir(portalDir, out string larpRoot))
                     candidateDirs.Add(Path.Combine(larpRoot, "mods"));
+                if (IsTequilaInstallDir(portalDir, out string tequilaRoot))
+                    candidateDirs.Add(Path.Combine(tequilaRoot, "mods"));
                 foreach (string sub in new[] { "mods", "plugins", "asi" })
                     candidateDirs.Add(Path.Combine(portalDir, sub));
                 foreach (string candidate in candidateDirs)
@@ -2316,6 +2353,8 @@ internal sealed class Workspace
                 List<string> candidateDirs = [];
                 if (IsLarpInstallDir(gameDir, out string larpRoot))
                     candidateDirs.Add(Path.Combine(larpRoot, "mods"));
+                if (IsTequilaInstallDir(gameDir, out string tequilaRoot))
+                    candidateDirs.Add(Path.Combine(tequilaRoot, "mods"));
                 foreach (string sub in new[] { "mods", "plugins", "asi" })
                     candidateDirs.Add(Path.Combine(gameDir, sub));
                 foreach (string autoMods in candidateDirs)

@@ -53,5 +53,6 @@
     102111393
   ],
   "launcher_auth": true,
-  "club_ambient_radio": true
+  "club_ambient_radio": true,
+  "volume_normalization": true
 }

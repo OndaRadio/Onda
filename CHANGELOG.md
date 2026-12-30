@@ -1,5 +1,23 @@
 # Changelog
 
+## v1.0.0.77 — 2026-12-30
+
+### Added
+- **Automatic In-Game Volume Normalization (enabled by default, with Settings toggle):**
+  - Added studio-grade **ITU-R BS.1770-4 (EBU R128)** look-ahead loudness normalization (`-14.0 LUFS` target) for in-game radio, paired with offline ReplayGain / R128 / Apple SoundCheck tag reading (`ID3v2` `TXXX`/`RVA2`, `FLAC`/`OGG` Vorbis comments, `MP4`/`M4A` freeform & `iTunNORM`, `WAV`/`AIFF`) and streaming ReplayGain metadata support.
+  - Works seamlessly across both **streaming stations** and **local files** (including standalone **Local files only** mode), while keeping standalone desktop music playback and real-time beat tracking completely untouched.
+  - Strictly adapts to and never exceeds the user's configured `volume_gain` ceiling (`0.50` default or any custom value in `RadioPlugin.json`), with a stereo-linked soft-knee peak guard that preserves L/R balance and prevents clipping.
+  - Added the **Volume normalization** toggle under Game & Radio settings across all 13 UI languages (automatically enabled on upgrade; hidden in Music-only mode).
+
+### Fixed
+- **Story mission soundtrack priority (Vault heist & scripted missions):**
+  - Fixed custom radio overriding scripted story mission soundtracks: during active story missions and protected mission scores (`m_MutePlayerRadioOnStart`, `AudioScene`, script `TurnOffRadio`), ONDA now cleanly yields to the game's native soundtrack priority at Tick 0 while keeping custom radio active during casual mission driving and freemode gameplay (including wanted chases).
+  - Suppressed ambient interior/shop custom radio speakers during active story mission music so world speakers never overlap mission soundtracks.
+- **Local files shuffle cross-session persistence:**
+  - Fixed local files shuffle repeating the same opening tracks on every game restart by persisting cross-session shuffle history (`RadioHistory_local_files.txt` in game and desktop `RecentShuffleIds`) while preserving full-cycle variety.
+- **Tequila Native & VISE portal compatibility:**
+  - Added detection and `<portal-root>\mods\` routing for **Tequila Native** (`tequila-native.exe`) and VISE subfolder layouts so one-click **Auto-detect / Install** always places the auto-loader in the right directory.
+
 ## v1.0.0.76 — 2026-12-28
 
 ### Fixed

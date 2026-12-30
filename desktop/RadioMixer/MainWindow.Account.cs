@@ -948,7 +948,7 @@ public partial class MainWindow
 
     private void AddRadioSettings(Panel left)
     {
-        var flags=new[]{("dynamic_chaining",Loc.T("DynamicMix"),Loc.T("DynamicMixDescription")),("hide_vanilla_stations",Loc.T("MyStationsOnly"),Loc.T("HideOtherStations")),("interior_ambient_radio",Loc.T("IndoorRadio"),Loc.T("IndoorRadioHint")),("club_ambient_radio",Loc.T("ClubRadio"),Loc.T("ClubRadioHint"))};
+        var flags=new[]{("dynamic_chaining",Loc.T("DynamicMix"),Loc.T("DynamicMixDescription")),("hide_vanilla_stations",Loc.T("MyStationsOnly"),Loc.T("HideOtherStations")),("interior_ambient_radio",Loc.T("IndoorRadio"),Loc.T("IndoorRadioHint")),("club_ambient_radio",Loc.T("ClubRadio"),Loc.T("ClubRadioHint")),("volume_normalization",Loc.T("VolumeNormalization"),Loc.T("VolumeNormalizationHint"))};
         foreach(var (key,title,note) in flags)
         {
             if(LocalOnly && key=="dynamic_chaining")continue;
