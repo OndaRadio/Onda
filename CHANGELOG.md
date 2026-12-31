@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.0.0.80 — 2026-12-31
+
+### Fixed
+- Some important fixes.
+
 ## v1.0.0.78 (Hotfix) — 2026-12-30
 
 ### Added
